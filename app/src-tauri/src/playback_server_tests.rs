@@ -99,6 +99,45 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
+#[tokio::test]
+async fn previous_patch_artwork_remains_revalidatable() {
+    let fixture = WireFixture::start().await;
+    let cache = fixture._directory.path().join("ddragon");
+    let current = cache.join("15.2.1");
+    std::fs::create_dir_all(current.join("icons/item")).unwrap();
+    for version in ["15.1.1", "15.2.1"] {
+        std::fs::write(
+            cache.join(version).join("item.json"),
+            br#"{"data":{"1001":{"name":"Boots"}}}"#,
+        )
+        .unwrap();
+    }
+    let url = format!("{}/ddragon/15.2.1/item/1001", fixture.base);
+    let client = client();
+    let stale = client.get(&url).send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert_eq!(stale.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(
+        stale.bytes().await.unwrap().as_ref(),
+        b"\x89PNG\r\n\x1a\nfixture"
+    );
+    std::fs::write(
+        current.join("icons/item/1001.png"),
+        b"\x89PNG\r\n\x1a\nnew patch",
+    )
+    .unwrap();
+    let exact = client.get(&url).send().await.unwrap();
+    assert_eq!(exact.status(), StatusCode::OK);
+    assert_eq!(
+        exact.headers()[CACHE_CONTROL],
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        exact.bytes().await.unwrap().as_ref(),
+        b"\x89PNG\r\n\x1a\nnew patch"
+    );
+}
+
 fn indexed_fixture(path: &Path, prefix: &'static [u8]) -> Arc<IndexedRecording> {
     let facts = playback_file::file_facts(&std::fs::File::open(path).unwrap()).unwrap();
     let metadata: serde_json::Value = serde_json::from_str(include_str!(

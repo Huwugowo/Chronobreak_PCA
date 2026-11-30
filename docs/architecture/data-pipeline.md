@@ -162,17 +162,26 @@ reads final recording facts separately from timeline and overlay reads. A
 checked facts change refreshes the matching viewer and affected History rows.
 An LP-only receipt refreshes the displayed match group. Replay preparation
 notices reuse healthy scopes, windows and overlay data on the same revision.
-History status polling refreshes queries when card readiness or full preparation
-changes, not after unchanged pending responses. Background refreshes retain the
-foreground loading state, and equal roster contents retain their mounted nodes.
+History queries start from the accepted snapshot while catalog status discovery
+continues. Each query checks the exact catalog key in its SQLite read transaction.
+The existing keyset cursor resumes a page shortened by the checked-facts input
+budget from its last returned match.
+Status polling refreshes queries when preparation changes. An early query that
+encounters unavailable or incomplete data can catch up once after discovery.
+Background refreshes retain the foreground loading state, and equal roster
+contents retain their mounted nodes.
 Known stale card facts are withheld until their source stamp is validated again.
 
 At desktop startup, Data Dragon publishes the newest complete local manifest
 cache before awaiting its online version check. A background patch check can
-cache newer manifests without changing the window's active artwork URLs.
-On a cache miss, the artwork route checks cached keys in earlier patches before
-requesting the asset remotely. Only exact-patch responses receive the immutable
-cache directive. Match History prepares approaching cards independently and
+cache newer manifests for the next launch without changing the window's active
+artwork URLs. When the requested patch lacks an icon, the route can immediately
+serve an older icon whose manifest identity agrees with the requested asset. It
+queues a bounded background download for the exact patch, deduplicated by cache
+path, and briefly backs off after a failure. Exact downloads are published
+atomically. Fallback responses remain uncached, so a later lookup can use the
+refreshed icon. Only exact-patch responses receive the immutable cache directive.
+Match History prepares approaching cards independently and
 reveals each when its checked facts and local artwork are ready. After 400 ms an
 approaching card can show available content and remain playable while late facts
 or artwork settle.

@@ -786,14 +786,19 @@ impl Index {
                 next = last_cursor;
                 break;
             }
-            let media = MediaId::parse(&row.get::<_, String>(0)?)?;
-            // Check SQLite text lengths before allocating/deserializing the row.
-            input_bytes += row.get_ref(1)?.as_str()?.len();
-            if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(2)? {
-                input_bytes += bytes.len();
-            }
-            ensure!(input_bytes <= MAX_RESPONSE_BYTES, "history input capacity");
             let current: bool = row.get(4)?;
+            // Check SQLite text lengths before allocating/deserializing the row.
+            let mut row_bytes = row.get_ref(1)?.as_str()?.len();
+            if current && let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(2)? {
+                row_bytes += bytes.len();
+            }
+            if row_bytes > MAX_RESPONSE_BYTES - input_bytes {
+                ensure!(last_cursor.is_some(), "history row input capacity");
+                next = last_cursor;
+                break;
+            }
+            input_bytes += row_bytes;
+            let media = MediaId::parse(&row.get::<_, String>(0)?)?;
             let result: Option<String> = if current { row.get(2)? } else { None };
             let result: Option<ResultFile> =
                 result.map(|r| serde_json::from_str(&r)).transpose()?;

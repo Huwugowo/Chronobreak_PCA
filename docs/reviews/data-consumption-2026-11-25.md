@@ -73,3 +73,47 @@ The slow case exercises the playable partial card. The browser fixture isolates
 renderer behavior on warm local assets. The current production cold/warm timing
 comparison remains blocked. The raw browser samples and temporary fixture are
 under `build/history-presentation-browser-20261130`.
+
+## November 30 production follow-up
+
+The regular Windows session reached production WebView on an isolated library
+with 80 distinct matches and two intact replay journals. The initial fully prepared
+History page needed 3,078,233 bytes of checked inputs. The old reader rejected it
+at its 2 MiB input limit, leaving only the basic cards. The reader now returns a
+short page with a continuation cursor. A native regression traverses a dense
+50-match result across that boundary and verifies the entire order.
+
+Across the three cold-empty exploratory runs per arm, median incomplete frames
+fell from 59 to 37 and median time to complete presentation rose from 3,254 to
+3,904 ms. The first cold rollover pair completed in 5,944 versus 3,624 ms and
+observed 205 versus 46 incomplete frames. The candidate populated exact-patch
+artwork. Warm baseline failures and intervening rebuild activity prevent a
+completion claim from this run. Raw observations are in
+`build/history-presentation-x5mLAl/report.json`.
+
+The release probe `tools/library_benchmark/history_presentation.mjs` runs a
+short matched comparison by default. Its additional recording bundles use the
+same two fixture templates, with fewer oversized result payloads so the legacy
+baseline can return a valid warmed page. It records launch-to-first-visible and
+launch-to-settled-presentation times, sampled incomplete frames, available
+images and settled placeholders. It also checks rollover fills the exact patch
+cache and exercises replay navigation with the settled warm cards.
+
+The post-fix production run captured 11 of 12 launches from one matched pair per
+scenario. Times are milliseconds from process launch. Each timed sample covered
+seven viewport cards.
+
+| Scenario | Cache | First visible, baseline → candidate | Complete, baseline → candidate | Incomplete frames, baseline → candidate |
+| --- | --- | ---: | ---: | ---: |
+| Initially empty | Cold | 2646 → 2613 | 4366 → 3412 | 100 → 47 |
+| Initially empty | Warm | 944 → 1078 | 1666 → 1394 | 40 → 19 |
+| Missing artwork | Cold | 2082 → 2551 | 4275 → 5233 | 129 → 161 |
+| Patch rollover | Cold | 2114 → 2584 | 8077 → 8016 | 351 → 326 |
+| Patch rollover | Warm | 754 → 877 | 2089 → 1227 | 77 → 21 |
+
+Both cold missing-artwork arms settled with 20 placeholders. The warm candidate
+for this scenario hit the launch deadline before WebView attachment. All other
+warm launches passed the replay round trip, and both rollover builds populated
+exact-patch Akali artwork. The slower cold missing-artwork result and absent warm
+observation leave the performance gate open. Raw observations are in
+`build/history-presentation-V4llmZ/report.json`.

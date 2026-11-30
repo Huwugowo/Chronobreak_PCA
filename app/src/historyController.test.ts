@@ -465,37 +465,56 @@ it("distinguishes queued replacements from completed superseded work without can
   controller.close();
 });
 
-it("queues the latest input until catalog admission and preserves its action while recordings import", async () => {
+it("admits prepared cards and foreground input while an unrelated catalog page is held", async () => {
   vi.useFakeTimers();
-  const ready = deferred<CatalogPage>(), importing = deferred<ImportProgress>();
+  const held = deferred<CatalogPage>();
   const events: HistoryQueryObservation[] = [];
   const o = origin("A", 1);
-  const api = { current: () => true, catalog: vi.fn(() => ready.promise), recording: vi.fn(() => importing.promise),
-    history: vi.fn(async () => page()), observeQuery: (event: HistoryQueryObservation) => events.push(event) };
+  const accepted = { ...page(), indexed_recordings: 1, unknown_recordings: 0,
+    rows: [{ game, media_id: game.media_id!, stats: {} as never, index_status: "ready", history_ready: true }] };
+  const api = { current: () => true,
+    catalog: vi.fn().mockResolvedValueOnce({ ...catalog(o.token), next: "100" }).mockReturnValueOnce(held.promise),
+    recording: vi.fn(), history: vi.fn(async () => accepted), observeQuery: (event: HistoryQueryObservation) => events.push(event) };
   const controller = new HistoryController(api);
-  controller.setContext(o, [game]);
-  controller.setQuery({ search: "old", limit: 50 }, "old-input");
-  await vi.advanceTimersByTimeAsync(500);
-  controller.setQuery({ search: "latest", limit: 50 }, "latest-input");
-  expect(api.history).not.toHaveBeenCalled();
-  expect(controller.value.error).toBeNull();
-  ready.resolve({ ...catalog(o.token), items: [{ game_timestamp: game.timestamp, media_id: game.media_id!, error: null,
-    progress: { media_id: game.media_id!, status: "pending", batches: 4 } as ImportProgress }] });
-  await flush();
-  expect(api.history).toHaveBeenCalledExactlyOnceWith(o.token, expect.objectContaining({ search: "latest" }));
-  expect(events.filter(event => event.actionId === "old-input").map(event => event.kind))
-    .toEqual(["history_query_scheduled", "history_query_replaced"]);
-  expect(events.filter(event => event.actionId === "latest-input").map(event => event.kind))
-    .toEqual(["history_query_scheduled", "history_query_dispatched", "history_query_completed", "history_query_admitted"]);
-  await vi.advanceTimersByTimeAsync(500);
-  expect(api.recording).toHaveBeenCalledTimes(1);
-  controller.setQuery({ search: "during import", limit: 50 }, "import-input");
-  await flush();
-  expect(api.history).toHaveBeenCalledTimes(2);
-  expect(controller.value).toMatchObject({ indexing: true, loading: false, error: null });
-  controller.close();
-  importing.resolve({ media_id: game.media_id!, status: "ready" } as ImportProgress);
-  await flush();
+  try {
+    controller.setContext(o, [game]);
+    await flush();
+    expect(api.catalog).not.toHaveBeenCalled();
+    expect(controller.value.page).toBe(accepted);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(api.catalog).toHaveBeenLastCalledWith(o.token, "100", o);
+    controller.setQuery({ search: "latest", limit: 50 }, "latest-input");
+    await flush();
+    expect(api.history).toHaveBeenLastCalledWith(o.token, expect.objectContaining({ search: "latest" }));
+    expect(events.filter(event => event.actionId === "latest-input").map(event => event.kind))
+      .toEqual(["history_query_scheduled", "history_query_dispatched", "history_query_completed", "history_query_admitted"]);
+    expect(controller.value).toMatchObject({ indexing: true, loading: false, error: null });
+    held.resolve(catalog(o.token));
+    await flush();
+    expect(api.history).toHaveBeenCalledTimes(2);
+    expect(controller.value.indexing).toBe(false);
+  } finally { controller.close(); }
+});
+
+it.each([false, true])("catches up once when early History data is already newer at status discovery (read fails: %s)", async fails => {
+  vi.useFakeTimers();
+  const o = origin("A", 1);
+  const held = deferred<CatalogPage>();
+  const row = { game, media_id: game.media_id!, stats: {} as never, index_status: "ready", history_ready: true };
+  const complete = { ...page(), rows: [row] };
+  const history = vi.fn().mockResolvedValue(complete);
+  if (fails) history.mockRejectedValueOnce(new Error("Catalog changed"));
+  else history.mockResolvedValueOnce({ ...page(), rows: [{ ...row, history_ready: false }] });
+  const controller = new HistoryController({ current: () => true, catalog: () => held.promise, recording: vi.fn(), history });
+  try {
+    controller.setContext(o, [game]);
+    await vi.advanceTimersByTimeAsync(4);
+    expect(history).toHaveBeenCalledOnce();
+    held.resolve(catalog(o.token));
+    await flush();
+    expect(history).toHaveBeenCalledTimes(2);
+    expect(controller.value).toMatchObject({ page: complete, error: null, initializing: false });
+  } finally { controller.close(); }
 });
 
 it("yields between bounded imports while queries run independently and close cancels continuation", async () => {
@@ -536,7 +555,7 @@ it("yields between catalog pages and pauses when navigation leaves Games", async
   expect(api.catalog).toHaveBeenCalledTimes(1);
   controller.setContext(null); first.resolve({ ...catalog(o.token), next: "100" }); await flush();
   await vi.advanceTimersByTimeAsync(1000);
-  expect(api.catalog).toHaveBeenCalledTimes(1); expect(api.history).not.toHaveBeenCalled(); controller.close();
+  expect(api.catalog).toHaveBeenCalledTimes(1); expect(api.history).toHaveBeenCalledOnce(); controller.close();
 });
 
 it("reuses the settled page when returning to the same accepted snapshot", async () => {

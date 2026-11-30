@@ -193,6 +193,69 @@ fn plan(index: &Index, label: &str, sql: &str, bindings: &[&dyn rusqlite::ToSql]
 }
 
 #[test]
+fn history_input_budget_returns_a_resumable_page() {
+    let fixture = Fixture::new(1);
+    let mut index = fixture.index();
+    let result = include_str!(
+        "../../../../fixtures/preprod-library/library/games/1792431584/league_result.json"
+    );
+    let mut result: chronobreak_league_data::ResultFile = serde_json::from_str(result).unwrap();
+    let tx = index.db.transaction().unwrap();
+    tx.execute("DELETE FROM recordings", []).unwrap();
+    for n in 0..50 {
+        let media = MediaId::parse(&synthetic_media(n)).unwrap();
+        let mut summary = fixture.summary.clone();
+        summary.media_id = Some(media.clone());
+        summary.timestamp = format!("{n:010}");
+        summary.match_group = Some(format!("{n:064x}"));
+        result.media_id = media;
+        tx.execute(
+            "INSERT INTO recordings(media_id,bundle,recorded_at,champion,mode,saved,outcome,summary_json,result_json,
+             telemetry_status,facts_current,match_group) VALUES (?1,?2,?3,?4,?5,0,'unknown',?6,?7,'ready',1,?8)",
+            params![result.media_id.as_str(), summary.timestamp, summary.recorded_at, summary.champion,
+                summary.game_mode, serde_json::to_string(&summary).unwrap(), serde_json::to_string(&result).unwrap(),
+                summary.match_group],
+        ).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let first = index
+        .history(
+            &HistoryQuery {
+                limit: 50,
+                ..Default::default()
+            },
+            50,
+        )
+        .unwrap();
+    assert!(!first.rows.is_empty() && first.rows.len() < 50);
+    let mut found: Vec<_> = first.rows.into_iter().map(|row| row.media_id).collect();
+    let mut after = first.next;
+    while let Some(cursor) = after {
+        assert_eq!(found.last(), Some(&cursor.media_id));
+        let page = index
+            .history(
+                &HistoryQuery {
+                    after: Some(cursor),
+                    limit: 50,
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert!(!page.rows.is_empty());
+        found.extend(page.rows.into_iter().map(|row| row.media_id));
+        after = page.next;
+    }
+    assert_eq!(
+        found,
+        (0..50)
+            .map(|n| MediaId::parse(&synthetic_media(n)).unwrap())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn measurement_fixture_keeps_history_keyset_and_exact_actor_identity() {
     let f = Fixture::new(1);
     let mut index = f.index();
