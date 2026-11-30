@@ -3,6 +3,9 @@
 Status: authoritative product-to-data contract, accepted by the user.
 Consolidated: 2026-10-14.
 
+The [consumption and presentation contract](#consumption-and-presentation) was
+accepted on 2026-11-25.
+
 This document consolidates the agreed feature-to-data and endpoint acquisition
 matrices. It owns the requirements, source semantics and collection decisions for
 this scope. It supersedes earlier conversational matrices and conflicting older
@@ -342,3 +345,44 @@ These are the remaining limits of the accepted contract, not a new roadmap:
 
 This consolidation changes documentation only. The matrices distinguish existing
 implementation from agreed requirements, candidate rates and unverified capabilities.
+
+## Consumption and presentation
+
+The player’s next action determines which data must be ready. Match History needs
+one recognizable, playable card per validated match. A replay needs the selected
+recording and its time mapping. Both can use prepared local data offline. The
+recording bundle remains authoritative, and a rebuilt index must give the same
+answers for the same sources.
+
+**A card is ready for first display** when it can open the correct recording or
+offer the correct parts, and its available context, outcome, player stats, build,
+roster and locally available artwork can be shown together. Use the existing
+screen rules for which fields apply. An observed zero is a value. An empty item
+slot, an unconfirmed outcome and an image still decoding are three different
+conditions. Keep that distinction through presentation. For genuinely absent or
+failed inputs, show the agreed omission or fixed-size fallback. If preparation is
+slow, offer a playable partial card within a bounded wait and allow late fields
+to fill in place. Keep recorded stats labelled as recorded when final stats are
+unknown. Keep pending data distinct from confirmed absence. Remote art,
+post-game results and other cards can finish independently. [Match card fields,
+actions and fallbacks](../ui/match-history.md)
+
+| Interaction | What the player sees and what it requires |
+| --- | --- |
+| Open Match History | Read the current grouped page. Prepare cards in or near the viewport concurrently. Reveal each in its sorted place as soon as it is ready. Cached local images count as ready when they can paint. Controls remain responsive while another card is pending. |
+| Finish a recording | Once a playable part has a validated match identity, update its group using its checked card facts. A second part joins the same card. Show the change on an already-open page as soon as its card is ready, even while replay details are being prepared. |
+| Receive late enrichment | Apply a confirmed result, roster correction, LP change or artwork to the affected fields. Keep the card, focus and unaffected images stable. Re-evaluate group membership, representative, order or filters when the changed fact can affect them. |
+| Favorite or unfavorite | Change the selected part’s star immediately, persist it and reconcile the outcome. Roll back failed intent. Update the saved count, delete eligibility and Favorites membership as appropriate. A group qualifies while any part is saved. |
+| Filter or page through History | Query the local index across eligible groups when criteria are committed. Keep the last accepted page identifiable while updating. Publish rows and cursor together. An event search with limited coverage can establish a hit but cannot establish that the event never happened. |
+| Open a replay | Validate the selected part and start its media. Load its initial event window and recorded state independently of optional final facts, artwork and the full scoreboard. Video controls work with missing League data. Measure first frame, usable timeline and full scoreboard separately. |
+| Navigate or seek | A mapped event jumps to its recording time. Panning, zooming or changing the selected source may require a new event window. An ordinary seek within loaded coverage uses local state. The thumb may preview a request immediately. The HUD follows the observed frame and the latest valid sample at or before it, preserving gaps and uncertainty. |
+| Return from replay | Restore the same History query, page, position and loaded cards. Restore focus to the opener when it still exists. Reconcile changes that occurred while away. An unchanged round trip reuses the existing presentation. |
+| Delete a recording | After confirmation and reconciliation, remove the affected part. Keep playable siblings and independent exported clips. Remove the match from the result when its last qualifying part disappears. A stale or failed deletion must reflect the actual library state. |
+
+Assess first display by **time to a usable, visibly populated card** and by the
+number of frames the player sees it assembling. Track partial-card responsiveness
+separately with genuinely missing and deliberately slow inputs. For an existing
+card, check that unrelated actions preserve its contents, focus and artwork.
+For a seek, measure release to presentation of the requested frame. The current
+implementation and fixture evidence are examined in the [application-side data
+review](../reviews/data-consumption-2026-11-25.md).

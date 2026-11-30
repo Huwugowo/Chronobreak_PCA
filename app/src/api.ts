@@ -23,6 +23,7 @@ import type {
   LeagueMatch,
   ReplayDescriptor,
   ReplayParticipant,
+  SavedRecording,
   ServerMetrics,
   SettingsUpdate,
   StorageUsage,
@@ -501,15 +502,21 @@ export const releaseReplayIndex = (token: string): void => {
   void invoke("release_replay_index", { token }).catch(() => {});
 };
 
-export const setGameSaved = async (gameTimestamp: string, saved: boolean, snapshotToken: string): Promise<void> => {
+export const setGameSaved = async (gameTimestamp: string, saved: boolean, snapshotToken: string): Promise<SavedRecording> => {
   if (useMockApi()) {
     await pausePreview();
+    const media = mockGames.find(game => game.timestamp === gameTimestamp)?.media_id;
+    if (!media) throw new Error("Recording identity unavailable for save");
     mockGames = mockGames.map((game) =>
       game.timestamp === gameTimestamp ? { ...game, saved } : game,
     );
-    return;
+    return { snapshot_token: snapshotToken, game_timestamp: gameTimestamp, media_id: media, saved };
   }
-  await invoke("save_game", { snapshotToken, gameTimestamp, saved });
+  const receipt = exactRecord(await invoke<unknown>("save_game", { snapshotToken, gameTimestamp, saved }),
+    ["snapshot_token", "game_timestamp", "media_id", "saved"], "saved_recording");
+  if (receipt.snapshot_token !== snapshotToken || receipt.game_timestamp !== gameTimestamp || receipt.saved !== saved)
+    throw new Error("The save response did not match the selected recording");
+  return { snapshot_token: snapshotToken, game_timestamp: gameTimestamp, media_id: parseMediaId(receipt.media_id), saved };
 };
 
 export const removeGame = async (gameTimestamp: string, snapshotToken: string): Promise<void> => {

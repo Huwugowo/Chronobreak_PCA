@@ -1,4 +1,4 @@
-import { onLibraryCatalogChanged, onPreparedData } from "./preparedData";
+import { onLibraryCatalogChanged, onPreparedData, onRankedLpPrepared, onRecordingFactsPrepared } from "./preparedData";
 import {
   Match,
   Show,
@@ -29,7 +29,6 @@ import {
   persistSettings,
   removeClip,
   removeGame,
-  resolveItemName,
   setGameSaved,
 } from "./api";
 import { initializeReplayBenchmark } from "./benchmark";
@@ -57,7 +56,6 @@ import { LibraryController, libraryError, type LibraryOrigin } from "./libraryCo
 import { HistoryController } from "./historyController";
 import { observeBenchmarkHistory } from "./benchmarkSearch";
 import { indexCatalog, indexRecording, queryHistory, resetLeagueIndex } from "./leagueIndex";
-import { reconcileSavedOverlay, isSaveCompletionCurrent, type SavedOverlay } from "./savedOverlay";
 import { editClipTags, editManagedClip, readClipPage, readClipPlayback, reconcileClips, replaceTagDefinition, sourcePosition, usesManagedClips,
   type ClipCard, type ClipEdit, type ClipFilters, type ClipGridCard, type ClipTagUpdate, type Tag } from "./managedClips";
 import styles from "./App.module.css";
@@ -122,15 +120,11 @@ function App() {
     }
     return null;
   });
-  const [saveOverlay, setSaveOverlay] = createSignal<SavedOverlay | null>(null);
-  createEffect(() => {
-    const state = libraryState();
-    setSaveOverlay(current => reconcileSavedOverlay(current, controller.origin(), state));
-  });
+  const [saveOverlay, setSaveOverlay] = createSignal<{ origin: LibraryOrigin; game: string; saved: boolean } | null>(null);
   const games = createMemo(() => {
     const canonical = libraryState().snapshot?.games;
     const overlay = saveOverlay();
-    return overlay ? canonical?.map(game => game.timestamp === overlay.game
+    return overlay && controller.mayPublish(overlay.origin) ? canonical?.map(game => game.timestamp === overlay.game
       ? { ...game, saved: overlay.saved } : game) : canonical;
   });
   const clips = createMemo(() => libraryState().snapshot?.clips);
@@ -156,18 +150,20 @@ function App() {
     return screen.screen === "library" ? screen.tab : previous;
   }, initialTab());
   const acceptedSnapshot = createMemo(() => libraryState().snapshot);
+  const acceptedToken = createMemo(() => acceptedSnapshot()?.token);
+  const managedClipCount = createMemo(() => acceptedSnapshot()?.managed_clip_count);
   const [changedCatalogToken, setChangedCatalogToken] = createSignal<string>();
   const libraryActionable = createMemo(() => libraryState().actionable);
   const hasHistoryPage = createMemo(() => Boolean(historyState().page));
   const needsClipIndex = createMemo(() => libraryTab() === "clips" || hasHistoryPage() || navigation().screen === "clip-export");
   createEffect(() => {
     if (!managed) return;
-    const snapshot = acceptedSnapshot();
+    const token = acceptedToken();
     const actionable = libraryActionable();
     clipIndexRetry();
     const origin = controller.origin();
-    if (!snapshot?.managed_clip_count || !actionable || !origin || !needsClipIndex() ||
-        snapshot.token === untrack(clipIndexToken)) return;
+    if (!managedClipCount() || !actionable || !origin || !needsClipIndex() ||
+        token === untrack(clipIndexToken)) return;
     let live = true;
     let timer: number | undefined;
     setClipIndexError(null);
@@ -195,6 +191,11 @@ function App() {
   const usage = createMemo(() => libraryState().snapshot?.usage);
   const [settings, { refetch: refetchSettings }] = createResource(loadSettings);
   const [ddragon, { refetch: refetchDdragon }] = createResource(loadDdragonStatus);
+  createEffect(() => {
+    if (ddragon()?.state !== "loading") return;
+    const checkAssets = window.setTimeout(() => { void refetchDdragon(); }, 700);
+    onCleanup(() => window.clearTimeout(checkAssets));
+  });
   const [benchmarkObserver] = createResource(initializeReplayBenchmark);
   const [hevcCapability, setHevcCapability] =
     createSignal<HevcProbeStatus | null>(null);
@@ -413,17 +414,13 @@ function App() {
 
   const toggleSaved = async (game: GameSummary, origin: LibraryOrigin | null) => {
     if (!origin || !controller.mayPublish(origin) || saveOverlay() || controller.value.busy) return;
-    const overlay: SavedOverlay = { origin, snapshot: controller.value.snapshot!, game: game.timestamp, saved: !game.saved, phase: "pending" };
+    const overlay = { origin, game: game.timestamp, saved: !game.saved };
     setSaveOverlay(overlay);
-    const result = await controller.mutate(origin, game.timestamp,
+    const result = await controller.saveGame(origin, game.timestamp, overlay.saved,
       token => setGameSaved(game.timestamp, overlay.saved, token));
-    // Mutation reconciliation remains mandatory even if this UI intent went stale.
-    if (!isSaveCompletionCurrent(overlay, controller.origin(), controller.value)) return;
+    setSaveOverlay(current => current === overlay ? null : current);
     if (result.admitted) showNotice(overlay.saved ? "Recording saved." : "Recording removed from saved games.");
-    else {
-      setSaveOverlay(current => current?.origin === origin ? null : current);
-      if (result.error) showError(result.error);
-    }
+    else if (result.error) showError(result.error);
   };
   const confirmDelete = async () => {
     const target = deleteTarget();
@@ -556,15 +553,17 @@ function App() {
   createEffect(() => {
     const state = libraryState();
     history.setContext(libraryTab() === "games" ? controller.origin() : null,
-      state.snapshot?.games, !state.actionable || state.busy !== null);
+      state.snapshot?.games, !state.actionable || (state.busy !== null && state.busy !== "favorite"));
   });
 
   createEffect(() => {
     const token = changedCatalogToken();
     if (!token) return;
     const state = libraryState();
-    if (state.snapshot?.token !== token) setChangedCatalogToken(undefined);
-    else if (navigation().screen === "library" && !state.refreshing && !state.busy) {
+    if (state.snapshot?.token !== token) {
+      // Native publication can announce a new token before its scan response arrives.
+      if (!state.refreshing) setChangedCatalogToken(undefined);
+    } else if (navigation().screen === "library" && !state.refreshing && !state.busy) {
       // Give an in-app mutation's own refresh first claim on this snapshot.
       queueMicrotask(() => {
         if (changedCatalogToken() !== token || navigation().screen !== "library" ||
@@ -619,8 +618,15 @@ function App() {
     const unsubscribePrepared = onPreparedData(media => {
       if (!changedCatalogToken()) history.prepared(media);
     });
+    const unsubscribeRankedLp = onRankedLpPrepared(media => {
+      if (!changedCatalogToken()) history.rankedLpPrepared(media);
+    });
+    const unsubscribeFacts = onRecordingFactsPrepared(media => {
+      if (!changedCatalogToken()) history.prepared(media);
+    });
     const unsubscribeCatalog = onLibraryCatalogChanged(token => {
-      if (controller.value.snapshot?.token === token) setChangedCatalogToken(token);
+      const state = controller.value;
+      if (state.refreshing || state.snapshot?.token === token) setChangedCatalogToken(token);
     });
     const unsubscribe = controller.subscribe(setLibraryState);
     setLibraryState(controller.value);
@@ -634,23 +640,13 @@ function App() {
         showError(error);
       });
 
-    const pollAssets = window.setInterval(async () => {
-      const status = await refetchDdragon();
-      if (status?.state !== "loading") {
-        window.clearInterval(pollAssets);
-        if (status?.state === "ready") {
-          const example = await resolveItemName("1001").catch(() => null);
-          console.info(`[League Replay] Data Dragon item 1001: ${example ?? "unresolved"}`);
-        }
-      }
-    }, 700);
-
     onCleanup(() => {
       unsubscribePrepared();
+      unsubscribeRankedLp();
+      unsubscribeFacts();
       unsubscribeCatalog();
       unsubscribe();
       controller.dispose();
-      window.clearInterval(pollAssets);
     });
   });
 

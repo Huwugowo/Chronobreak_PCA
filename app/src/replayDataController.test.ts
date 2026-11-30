@@ -91,13 +91,15 @@ describe("ReplayDataController", () => {
     const indexRecording = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ media_id: media, status: "ready", batches: 0, position: null, tail_bytes: 0 });
     const { api, controller } = setup({ indexRecording });
     try {
-      void controller.initialize();
+      const initial = controller.initialize();
       await vi.waitFor(() => expect(indexRecording).toHaveBeenCalledOnce());
       expect(api.loadRecordingFacts).toHaveBeenCalledOnce();
-      const refreshed = controller.prepared();
+      const refreshed = controller.refreshFacts();
       release({ media_id: media, status: "ready", batches: 0, position: null, tail_bytes: 0 });
       await refreshed;
+      await initial;
       expect(api.loadRecordingFacts).toHaveBeenCalledTimes(2);
+      expect(indexRecording).toHaveBeenCalledTimes(1);
       expect(controller.value.indexing).toBe("ready");
     } finally { controller.dispose(); }
   });
@@ -157,6 +159,21 @@ describe("ReplayDataController", () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(controller.value.activeWindow?.events).toHaveLength(1);
     vi.useRealTimers();
+  });
+
+  it("admits the initial event window while final facts are still outstanding", async () => {
+    const facts = deferred<Awaited<ReturnType<ConstructorParameters<typeof ReplayDataController>[0]["loadRecordingFacts"]>>>();
+    const { controller } = setup({ loadRecordingFacts: () => facts.promise });
+    try {
+      controller.requestWindow(query());
+      const opened = controller.initialize();
+      await vi.waitFor(() => expect(controller.value.activeWindow).toEqual(page(1)));
+      expect(controller.value.loading.facts).toBe(true);
+      expect(controller.value.indexing).toBe("ready");
+      facts.resolve({ media_id: media, league_match: null, league_result: null, local_player_name: "Me" });
+      await opened;
+      expect(controller.value.facts?.local_player_name).toBe("Me");
+    } finally { controller.dispose(); }
   });
 
   it("continues optional indexing after facts fail and clears that error on explicit retry", async () => {

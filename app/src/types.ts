@@ -47,6 +47,8 @@ export type LibrarySnapshot = {
   archive_error?: string | null;
 };
 
+export type SavedRecording = { snapshot_token: string; game_timestamp: string; media_id: MediaId; saved: boolean };
+
 export type ClipDuration =
   | { state: "available"; duration_ms: number }
   | { state: "unavailable" };

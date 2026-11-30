@@ -14,5 +14,11 @@ function subscribe<T>(name: string, callback: (payload: T) => void): () => void 
 export const onPreparedData = (callback: (media: string[]) => void) =>
   subscribe<string[]>("league-data-prepared", media => { if (Array.isArray(media)) callback(media); });
 
+export const onRankedLpPrepared = (callback: (media: string[]) => void) =>
+  subscribe<string[]>("league-ranked-lp-prepared", media => { if (Array.isArray(media)) callback(media); });
+
+export const onRecordingFactsPrepared = (callback: (media: string[]) => void) =>
+  subscribe<string[]>("league-recording-facts-prepared", media => { if (Array.isArray(media)) callback(media); });
+
 export const onLibraryCatalogChanged = (callback: (token: string) => void) =>
   subscribe<string>("library-catalog-changed", token => { if (typeof token === "string") callback(token); });

@@ -33,7 +33,7 @@ export type HistoryQuery = { after?: HistoryCursor | null; limit: number; queue_
 export type HistoryStats = { source: "final_eog" | "recorded_snapshot" | "unavailable"; kills: number | null; deaths: number | null; assists: number | null;
   items: Array<number | null> | null; summoner_spells: Array<string | null> | null; keystone_id: number | null; secondary_style: number | null; creep_score: number | null; duration_seconds: number | null;
   evidence: Evidence | null; final_evidence: ResultEvidence | null; game_tick: string | null };
-export type HistoryRow = { media_id: MediaId; game: GameSummary; stats: HistoryStats; index_status: string; event_tag?: TagAssignment; clip_count?: number; ranked_lp_delta?: number };
+export type HistoryRow = { media_id: MediaId; game: GameSummary; stats: HistoryStats; index_status: string; history_ready?: boolean; event_tag?: TagAssignment; clip_count?: number; ranked_lp_delta?: number };
 export type HistoryPage = { rows: HistoryRow[]; next: HistoryCursor | null; indexed_recordings: number; catalog_recordings: number; unknown_recordings: number };
 export type ImportProgress = { media_id: MediaId; status: string; batches: number; position: Position | null; tail_bytes: number; history_ready?: boolean };
 type Position = { end_offset: number; last_sequence: number; checksum: number[] };
@@ -120,7 +120,10 @@ export function decodeHistoryPage(value: unknown): HistoryPage {
     if (hasClipCount) keys.push("clip_count");
     const hasRankedLp = Object.prototype.hasOwnProperty.call(object(value), "ranked_lp_delta");
     if (hasRankedLp) keys.push("ranked_lp_delta");
+    const hasHistoryReady = Object.prototype.hasOwnProperty.call(object(value), "history_ready");
+    if (hasHistoryReady) keys.push("history_ready");
     const row = exact(value, keys, "history.row");
+    if (hasHistoryReady && typeof row.history_ready !== "boolean") throw new Error("history card readiness");
     const lp = row.ranked_lp_delta;
     if (hasRankedLp && (typeof lp !== "number" || !Number.isInteger(lp) || lp < -2147483648 || lp > 2147483647)) {
       throw new Error("history ranked LP");
@@ -143,6 +146,7 @@ export function decodeHistoryPage(value: unknown): HistoryPage {
       eventTag = { id: text(tag.id), label: text(tag.label), tier: tag.tier === null ? null : integer(tag.tier), builtin: true, source: "detected" };
     }
     return { media_id: media, game, stats, index_status: status(row.index_status),
+      ...(typeof row.history_ready === "boolean" ? { history_ready: row.history_ready } : {}),
       ...(eventTag ? { event_tag: eventTag } : {}),
       ...(hasClipCount ? { clip_count: integer(row.clip_count) } : {}),
       ...(typeof lp === "number" ? { ranked_lp_delta: lp } : {}) };

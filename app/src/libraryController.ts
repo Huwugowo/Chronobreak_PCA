@@ -1,4 +1,4 @@
-import type { AppSettings, ClipDuration, ClipDurations, LibrarySnapshot, StorageUsage } from "./types";
+import type { AppSettings, ClipDuration, ClipDurations, LibrarySnapshot, SavedRecording, StorageUsage } from "./types";
 
 /** An action keeps this identity from selection through dispatch and completion. */
 export type LibraryOrigin = Readonly<{
@@ -18,14 +18,13 @@ export type LibraryState = {
   deletion: LibrarySelection | null;
   durations: Readonly<Record<string, DurationDisplay>>;
   busy: string | null;
-  mutationRefresh: { origin: LibraryOrigin; succeeded: boolean } | null;
 };
 type Dependencies = {
   refresh: () => Promise<LibrarySnapshot>;
   durations: (token: string, ids: string[], retry: boolean) => Promise<ClipDurations>;
 };
 type DurationIntent = { origin: LibraryOrigin; epoch: number; ids: string[]; retry: boolean };
-export type ReplayReadLane = "details" | "overlay";
+export type ReplayReadLane = "details" | "overlay" | "facts";
 export type ReplayRead = <T>(work: (token: string) => Promise<T>, lane?: ReplayReadLane) => Promise<T>;
 export type IndexWritePurpose = "history" | "replay" | "maintenance" | "clips" | "tags";
 type ReplayIntent = { run: () => Promise<void>; cancel: () => void };
@@ -51,7 +50,7 @@ export const libraryError = (error: unknown): string => {
 export class LibraryController {
   private state: LibraryState = {
     root: null, snapshot: null, request: 0, refreshing: false, actionable: false,
-    error: null, selectedGame: null, activeClip: null, deletion: null, durations: {}, busy: null, mutationRefresh: null,
+    error: null, selectedGame: null, activeClip: null, deletion: null, durations: {}, busy: null,
   };
   private listeners = new Set<(state: LibraryState) => void>();
   private closed = false;
@@ -66,8 +65,9 @@ export class LibraryController {
   private durationEpoch = 0;
   private clipsVisible = false;
   private replayActive = false;
+  private replayFactsActive = false;
   private replayPending = new Map<ReplayReadLane, ReplayIntent>();
-  private replayRequest: Record<ReplayReadLane, number> = { details: 0, overlay: 0 };
+  private replayRequest: Record<ReplayReadLane, number> = { details: 0, overlay: 0, facts: 0 };
   private indexActive = false;
   private indexPending = new Map<IndexWritePurpose, ReplayIntent>();
 
@@ -104,10 +104,10 @@ export class LibraryController {
     this.navigation++;
     this.supersedeDurations();
     this.publish({ root, snapshot: null, selectedGame: null, activeClip: null, deletion: null,
-      actionable: false, error: null, mutationRefresh: null });
+      actionable: false, error: null });
     this.refresh();
   }
-  refresh(mutationRefresh: LibraryState["mutationRefresh"] = null) {
+  refresh() {
     if (this.closed || this.state.root === null) return Promise.resolve(null);
     this.refreshCompletion?.(null);
     const completion = new Promise<LibraryOrigin | null>(resolve => { this.refreshCompletion = resolve; });
@@ -118,7 +118,7 @@ export class LibraryController {
     this.publish({ request: this.state.request + 1, refreshing: true,
       // Keep the complete cards visible, but stop admitting tokenized actions
       // while the backend has invalidated the old selected token.
-      actionable: false, error: null, mutationRefresh });
+      actionable: false, error: null });
     this.pumpRefresh();
     return completion;
   }
@@ -221,7 +221,7 @@ export class LibraryController {
     this.indexPending.clear();
   }
 
-  /** One active read across lifetimes, latest pending intent per independent purpose. */
+  /** One timeline read and one optional facts read across lifetimes. */
   readReplay<T>(origin: LibraryOrigin, game: string, work: (token: string) => Promise<T>, lane: ReplayReadLane = "details"): Promise<T> {
     const currentSelection = () => this.mayPublish(origin) &&
       this.state.snapshot?.games.some(item => item.timestamp === game);
@@ -248,17 +248,23 @@ export class LibraryController {
     });
   }
   private pumpReplay() {
-    if (this.closed || this.replayActive) return;
-    const next = this.replayPending.entries().next().value;
+    if (this.closed) return;
+    const next = [...this.replayPending.entries()].find(([lane]) => lane === "facts" ? !this.replayFactsActive : !this.replayActive);
     if (!next) return;
     const [lane, intent] = next;
     this.replayPending.delete(lane);
-    this.replayActive = true;
-    void intent.run().finally(() => { this.replayActive = false; this.pumpReplay(); });
+    if (lane === "facts") this.replayFactsActive = true;
+    else this.replayActive = true;
+    void intent.run().finally(() => {
+      if (lane === "facts") this.replayFactsActive = false;
+      else this.replayActive = false;
+      this.pumpReplay();
+    });
   }
   private supersedeReplay() {
     this.replayRequest.details++;
     this.replayRequest.overlay++;
+    this.replayRequest.facts++;
     for (const intent of this.replayPending.values()) intent.cancel();
     this.replayPending.clear();
   }
@@ -283,10 +289,37 @@ export class LibraryController {
     // Includes stale-token rejection and partial-error completion. M2 can reject
     // an old export response AFTER publishing its files into the captured root.
     if (mode !== "metadata" && !this.closed && origin.root === this.state.root)
-      this.refresh(admitted ? { origin, succeeded: error === undefined } : null);
+      this.refresh();
     this.pumpRefresh();
     return admitted && error === undefined ? { admitted: true, value: value as T }
       : { admitted: false, ...(admitted && error !== undefined ? { error } : {}) };
+  }
+
+  async saveGame(origin: LibraryOrigin, id: string, saved: boolean, work: (token: string) => Promise<SavedRecording>):
+    Promise<OperationResult<SavedRecording>> {
+    const media = this.state.snapshot?.games.find(game => game.timestamp === id)?.media_id;
+    if (!media || !this.mayStart(origin) || this.exclusiveActionActive)
+      return { admitted: false, error: "The library changed. Refresh and select the item again." };
+    this.exclusiveActionActive = true;
+    this.publish({ busy: "favorite" });
+    try {
+      const receipt = await work(origin.token);
+      if (receipt?.snapshot_token !== origin.token || receipt.game_timestamp !== id || receipt.media_id !== media || receipt.saved !== saved)
+        throw new Error("The save response did not match the selected recording");
+      const snapshot = this.state.snapshot;
+      if (!snapshot || !this.mayStart(origin)) throw new Error("The library changed while saving the recording");
+      const games = snapshot.games.map(game => game.timestamp === id && game.saved !== saved ? { ...game, saved } : game);
+      this.publish({ snapshot: { ...snapshot, games } });
+      return this.mayPublish(origin) ? { admitted: true, value: receipt } : { admitted: false };
+    } catch (error) {
+      const admitted = this.mayPublish(origin);
+      if (!this.closed && origin.root === this.state.root && !this.state.refreshing) this.refresh();
+      return { admitted: false, ...(admitted ? { error: libraryError(error) } : {}) };
+    } finally {
+      this.exclusiveActionActive = false;
+      this.publish({ busy: null });
+      this.pumpRefresh();
+    }
   }
 
   async saveSettings(origin: LibraryOrigin, work: (token: string) => Promise<AppSettings>):

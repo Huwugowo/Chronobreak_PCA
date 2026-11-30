@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { formatBytes, formatDate, formatDuration, formatKdaRatio, formatMatchDuration, formatTimestampDate } from "../format";
 import { ddragonAsset, hideFailedImage } from "../ddragonAssets";
 import { previewMatchOutcomeFor, type PreviewMatchOutcome } from "../dev/matchHistoryPreview";
@@ -51,6 +51,7 @@ type Props = {
 
 const itemSlots = Array.from({ length: 7 }, (_, slot) => slot);
 const rosterTeams = ["ally", "enemy"] as const;
+const CARD_PREPARATION_MS = 400;
 
 const unavailableStats: HistoryStats = { source: "unavailable", kills: null, deaths: null, assists: null, items: null, keystone_id: null, secondary_style: null, summoner_spells: null, creep_score: null, duration_seconds: null, evidence: null, final_evidence: null, game_tick: null };
 
@@ -171,6 +172,15 @@ function LibraryScreen(props: Props) {
 }
 
 function GamesLibrary(props: Props) {
+  const approachingCards = new WeakMap<Element, () => void>();
+  const cardObserver = typeof IntersectionObserver === "undefined" ? undefined : new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      cardObserver?.unobserve(entry.target);
+      approachingCards.get(entry.target)?.();
+    }
+  }, { rootMargin: "160px 0px" });
+  onCleanup(() => cardObserver?.disconnect());
   const [filters, setFilters] = createSignal(emptyHistoryFilters());
   const [benchmarkText, setBenchmarkText] = createSignal("");
   const [textPending, setTextPending] = createSignal(false);
@@ -180,7 +190,7 @@ function GamesLibrary(props: Props) {
   let searchActionId: string | undefined;
   let scheduledSearchActionId: string | undefined;
   createEffect(on(
-    [benchmarkText, filters, () => JSON.stringify(props.snapshotOrigin)],
+    [benchmarkText, filters],
     (values, previous) => {
       clearTimeout(searchTimer);
       recordBenchmarkSearchSchedule("coalesced", scheduledSearchActionId);
@@ -196,7 +206,7 @@ function GamesLibrary(props: Props) {
         searchActionId = undefined;
       };
       // The synthetic benchmark keeps its original free-text query workload.
-      if (previous && query.search && values[1] === previous[1] && values[2] === previous[2]) {
+      if (previous && query.search && values[1] === previous[1]) {
         setTextPending(true);
         scheduledSearchActionId = searchActionId;
         recordBenchmarkSearchSchedule("scheduled", searchActionId, 180);
@@ -325,6 +335,7 @@ function GamesLibrary(props: Props) {
                 const health = () => replayHealth(game());
                 const stats = createMemo(() => row()?.stats ?? unavailableStats, undefined, { equals: equalCardStats });
                 const hasRow = createMemo(() => row() !== undefined);
+                const keystone = () => hasRow() ? stats().keystone_id : game().keystone_id;
                 const lp = createMemo(() => {
                   const result = outcome();
                   return result === "victory" || result === "defeat" ? row()?.ranked_lp_delta : undefined;
@@ -358,10 +369,42 @@ function GamesLibrary(props: Props) {
                   const seconds = stats().duration_seconds;
                   return seconds === null ? game().duration_ms : seconds * 1_000;
                 };
+                const [revealed, setRevealed] = createSignal(!cardObserver || !props.history);
+                const [approaching, setApproaching] = createSignal(false);
+                let article!: HTMLElement;
+                let openButton!: HTMLButtonElement;
+                onMount(() => {
+                  if (revealed() || !cardObserver) return;
+                  approachingCards.set(article, () => setApproaching(true));
+                  cardObserver.observe(article);
+                  onCleanup(() => cardObserver.unobserve(article));
+                });
+                createEffect(() => {
+                  if (!approaching() || revealed()) return;
+                  const deadline = window.setTimeout(() => setRevealed(true), CARD_PREPARATION_MS);
+                  onCleanup(() => window.clearTimeout(deadline));
+                });
+                createEffect(() => {
+                  if (revealed() || !approaching()) return;
+                  const checked = row();
+                  const assets = props.ddragon;
+                  game();
+                  const factsReady = checked?.history_ready ?? (checked && (checked.index_status !== "pending" || checked.stats.source !== "unavailable"));
+                  if (!factsReady || assets.state === "loading") return;
+                  let current = true;
+                  onCleanup(() => { current = false; });
+                  queueMicrotask(async () => {
+                    if (!current || revealed()) return;
+                    await Promise.allSettled([...openButton.querySelectorAll("img")].map(image => image.decode()));
+                    if (current) setRevealed(true);
+                  });
+                });
+                const imageLoading = () => approaching() ? "eager" as const : "lazy" as const;
                 return (
-                  <><article class={matchStyles.matchItem} data-outcome={outcome() ?? undefined}>
+                  <><article ref={article} class={matchStyles.matchItem} data-outcome={outcome() ?? undefined}
+                    data-preparing={!revealed() ? "true" : undefined} inert={!revealed()}>
                     <div class={matchStyles.matchSummary}>
-                    <button
+                    <button ref={openButton}
                       class={matchStyles.matchOpen}
                       type="button"
                       onClick={() => {
@@ -431,7 +474,7 @@ function GamesLibrary(props: Props) {
                               <img
                                 src={championAsset()!}
                                 alt=""
-                                loading="lazy"
+                                loading={imageLoading()}
                                 decoding="async"
                                 onError={hideFailedImage}
                               />
@@ -447,7 +490,7 @@ function GamesLibrary(props: Props) {
                                       <img
                                         src={ddragonAsset(props.ddragon, "spell", spell)!}
                                         alt=""
-                                        loading="lazy"
+                                        loading={imageLoading()}
                                         decoding="async"
                                         onError={hideFailedImage}
                                       />
@@ -459,11 +502,11 @@ function GamesLibrary(props: Props) {
 
                             <span class={matchStyles.runes}>
                               <span class={`${matchStyles.assetIcon} ${matchStyles.runeIcon}`} title="Keystone rune">
-                                <Show when={ddragonAsset(props.ddragon, "rune", stats().keystone_id ?? game().keystone_id)}>
+                                <Show when={ddragonAsset(props.ddragon, "rune", keystone())}>
                                   <img
-                                    src={ddragonAsset(props.ddragon, "rune", stats().keystone_id ?? game().keystone_id)!}
+                                    src={ddragonAsset(props.ddragon, "rune", keystone())!}
                                     alt=""
-                                    loading="lazy"
+                                    loading={imageLoading()}
                                     decoding="async"
                                     onError={hideFailedImage}
                                   />
@@ -474,7 +517,7 @@ function GamesLibrary(props: Props) {
                                   <img
                                     src={ddragonAsset(props.ddragon, "rune", stats().secondary_style)!}
                                     alt=""
-                                    loading="lazy"
+                                    loading={imageLoading()}
                                     decoding="async"
                                     onError={hideFailedImage}
                                   />
@@ -505,7 +548,7 @@ function GamesLibrary(props: Props) {
                                     <img
                                       src={ddragonAsset(props.ddragon, "item", stats().items?.[slot])!}
                                       alt=""
-                                      loading="lazy"
+                                      loading={imageLoading()}
                                       decoding="async"
                                       onError={hideFailedImage}
                                     />
@@ -537,7 +580,7 @@ function GamesLibrary(props: Props) {
                                         participant.champion === "Unknown" ? null : participant.champion,
                                       )}>
                                         {(src) => (
-                                          <img src={src} alt="" loading="lazy" decoding="async" onError={hideFailedImage} />
+                                          <img src={src} alt="" loading={imageLoading()} decoding="async" onError={hideFailedImage} />
                                         )}
                                       </Show>
                                     </span>

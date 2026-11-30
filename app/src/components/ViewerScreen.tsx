@@ -1,4 +1,4 @@
-import { onPreparedData } from "../preparedData";
+import { onPreparedData, onRecordingFactsPrepared } from "../preparedData";
 import {
   For,
   Match,
@@ -275,6 +275,9 @@ function PlaybackSurface(props: Props & { descriptor: ReplayDescriptor; opening?
       });
     });
     onCleanup(unsubscribePrepared);
+    onCleanup(onRecordingFactsPrepared(media => {
+      if (media.includes(mediaTimeline.mediaId)) void replayData.refreshFacts();
+    }));
     // The media mount starts synchronously. Let details overlap native loading.
     queueMicrotask(() => {
       if (!disposed) { void replayData.initialize(); setDetailsScheduled(false); }

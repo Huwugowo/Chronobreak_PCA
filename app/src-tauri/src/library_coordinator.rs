@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chronobreak_replay_time::MediaId;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
@@ -100,6 +101,7 @@ pub(crate) struct LibraryCoordinator {
     replay_slot: Arc<Semaphore>,
     index_writer_slot: Arc<Semaphore>,
     index_reader_slots: Arc<Semaphore>,
+    recording_facts_slot: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub(crate) struct MutationCompletion {
     coordinator: LibraryCoordinator,
     roots: Arc<MediaRoots>,
     pub capture: RootCapture,
+    invalidate: bool,
     // Keeps the single mutation owner until the operation's side effects and
     // completion admission have both been evaluated.
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -155,9 +158,19 @@ impl MutationCompletion {
 
 impl Drop for MutationCompletion {
     fn drop(&mut self) {
-        self.coordinator
-            .invalidate_capture(&self.roots, &self.capture);
+        if self.invalidate {
+            self.coordinator
+                .invalidate_capture(&self.roots, &self.capture);
+        }
     }
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct SavedRecording {
+    pub snapshot_token: String,
+    pub game_timestamp: String,
+    pub media_id: MediaId,
+    pub saved: bool,
 }
 
 impl LibraryCoordinator {
@@ -170,6 +183,7 @@ impl LibraryCoordinator {
             replay_slot: Arc::new(Semaphore::new(1)),
             index_writer_slot: Arc::new(Semaphore::new(1)),
             index_reader_slots: Arc::new(Semaphore::new(2)),
+            recording_facts_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -432,6 +446,7 @@ impl LibraryCoordinator {
         self.replay_slot.close();
         self.index_writer_slot.close();
         self.index_reader_slots.close();
+        self.recording_facts_slot.close();
     }
 
     fn capture_selection(
@@ -591,6 +606,41 @@ impl LibraryCoordinator {
         } else {
             &self.index_reader_slots
         };
+        self.snapshot_job(slot, roots, token, game, build).await
+    }
+
+    /// Final recording facts come from files and never take a replay/SQL slot.
+    pub(crate) async fn recording_facts_job<T: Send + 'static>(
+        &self,
+        roots: Arc<MediaRoots>,
+        token: &str,
+        game: &str,
+        build: impl FnOnce(&std::path::Path, &LibrarySnapshot) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, LibraryRefreshError> {
+        self.snapshot_job(
+            &self.recording_facts_slot,
+            roots,
+            token,
+            Some(game),
+            move |root, snapshot, _| build(root, snapshot),
+        )
+        .await
+    }
+
+    async fn snapshot_job<T: Send + 'static>(
+        &self,
+        slot: &Arc<Semaphore>,
+        roots: Arc<MediaRoots>,
+        token: &str,
+        game: Option<&str>,
+        build: impl FnOnce(
+            &std::path::Path,
+            &LibrarySnapshot,
+            &dyn Fn() -> anyhow::Result<()>,
+        ) -> anyhow::Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T, LibraryRefreshError> {
         let permit = Arc::clone(slot)
             .try_acquire_owned()
             .map_err(|error| match error {
@@ -806,8 +856,100 @@ impl LibraryCoordinator {
             coordinator: self.clone(),
             roots: Arc::clone(roots),
             capture,
+            invalidate: true,
             _permit: admission,
         })
+    }
+
+    pub(crate) async fn save_game(
+        &self,
+        roots: &Arc<MediaRoots>,
+        token: &str,
+        game: String,
+        saved: bool,
+    ) -> Result<SavedRecording, String> {
+        let completion = self
+            .admit_export(roots, token, &game)
+            .map_err(command_error)?;
+        let expected = self
+            .selected_snapshot(&completion.capture.path)
+            .filter(|(_, snapshot, _)| snapshot.token == token)
+            .and_then(|(_, snapshot, _)| {
+                snapshot
+                    .games
+                    .iter()
+                    .find(|part| part.timestamp == game)?
+                    .media_id
+                    .clone()
+            })
+            .ok_or_else(|| "recording identity unavailable for save".to_owned())?;
+        tokio::task::spawn_blocking(move || {
+            let mut completion = completion;
+            let owner = crate::library_mutation::LibraryMutation::acquire(
+                &completion.capture.path,
+                &completion.capture.root,
+            )?;
+            library::save_game_checked(&owner, &game, Some(&expected), saved)?;
+            let receipt = SavedRecording {
+                snapshot_token: completion.capture.token.clone(),
+                game_timestamp: game,
+                media_id: expected,
+                saved,
+            };
+            completion.coordinator.publish_saved(
+                &completion.roots,
+                &completion.capture,
+                &receipt,
+            )?;
+            completion.invalidate = false;
+            drop(owner);
+            drop(completion);
+            Ok::<_, anyhow::Error>(receipt)
+        })
+        .await
+        .map_err(|_| "library save worker failed".to_owned())?
+        .map_err(crate::error_string)
+    }
+
+    fn publish_saved(
+        &self,
+        roots: &MediaRoots,
+        capture: &RootCapture,
+        receipt: &SavedRecording,
+    ) -> anyhow::Result<()> {
+        let mut publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let (path, root) = roots.output_pair();
+        anyhow::ensure!(
+            !publication.closed
+                && publication.root_epoch == capture.root_epoch
+                && publication.selected_token.as_deref() == Some(&capture.token)
+                && path == capture.path
+                && root == capture.root,
+            "library save superseded"
+        );
+        let Some(current) = publication.current.as_mut() else {
+            anyhow::bail!("library save superseded")
+        };
+        let index = current
+            .snapshot
+            .games
+            .iter()
+            .position(|part| {
+                part.timestamp == receipt.game_timestamp
+                    && part.media_id.as_ref() == Some(&receipt.media_id)
+            })
+            .ok_or_else(|| anyhow::anyhow!("recording identity changed since scan"))?;
+        if current.snapshot.games[index].saved != receipt.saved {
+            let snapshot = Arc::make_mut(&mut current.snapshot);
+            snapshot.games[index].saved = receipt.saved;
+            let saved_media = Arc::make_mut(&mut snapshot.saved_media);
+            if receipt.saved {
+                saved_media.insert(receipt.media_id.clone());
+            } else {
+                saved_media.remove(&receipt.media_id);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn mutate<T: Send + 'static>(
@@ -833,6 +975,7 @@ impl LibraryCoordinator {
             coordinator: self.clone(),
             roots: Arc::clone(roots),
             capture,
+            invalidate: true,
             _permit: permit,
         };
         tokio::task::spawn_blocking(move || {
@@ -1026,6 +1169,100 @@ mod tests {
             .current
             .as_ref()
             .map(|value| Arc::clone(&value.snapshot))
+    }
+
+    #[tokio::test]
+    async fn optional_recording_facts_and_timeline_reads_have_independent_admission() {
+        let directory = tempdir().unwrap();
+        let path = directory.path();
+        library::tests::write_matched_game(path, "100", "2026-08-05T10:00:00Z", false);
+        let roots = Arc::new(MediaRoots::new(path.into()).unwrap());
+        let coordinator = LibraryCoordinator::new();
+        let scan = coordinator.refresh(&roots, ORIGIN).await.unwrap();
+        let readers = coordinator.index_reader_slots.try_acquire_many(2).unwrap();
+        coordinator
+            .recording_facts_job(Arc::clone(&roots), &scan.token, "100", |_, snapshot| {
+                assert_eq!(snapshot.games[0].timestamp, "100");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(readers);
+        let _facts = coordinator.recording_facts_slot.try_acquire().unwrap();
+        coordinator
+            .index_job(roots, &scan.token, Some("100"), false, |_, _, check| {
+                check()
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn checked_save_reuses_token_and_rejects_a_replaced_recording() {
+        let directory = tempdir().unwrap();
+        let path = directory.path();
+        let bundle = library::tests::write_matched_game(path, "100", "2026-08-05T10:00:00Z", false);
+        let roots = Arc::new(MediaRoots::new(path.into()).unwrap());
+        let coordinator = LibraryCoordinator::new();
+        let scan = coordinator.refresh(&roots, ORIGIN).await.unwrap();
+        let first = coordinator
+            .save_game(&roots, &scan.token, "100".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(first.media_id, scan.games[0].media_id.clone().unwrap());
+        assert!(
+            current(&coordinator)
+                .unwrap()
+                .saved_media
+                .contains(&first.media_id)
+        );
+        let metadata = bundle.join(library::METADATA_JSON);
+        let compact = serde_json::to_vec(
+            &serde_json::from_slice::<serde_json::Value>(&fs::read(&metadata).unwrap()).unwrap(),
+        )
+        .unwrap();
+        fs::write(&metadata, &compact).unwrap();
+        assert_eq!(
+            coordinator
+                .save_game(&roots, &scan.token, "100".into(), true)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(fs::read(&metadata).unwrap(), compact);
+
+        let deletion = coordinator
+            .mutate(&roots, &scan.token, Selection::Game("100"), |owner| {
+                library::delete_game(owner, "100")
+            })
+            .await;
+        assert!(deletion.unwrap_err().contains("saved"));
+        assert!(bundle.join("video.mp4").is_file());
+
+        let next = coordinator.refresh(&roots, ORIGIN).await.unwrap();
+        let replacement = MediaId::new_v4();
+        library::tests::write_matched_game_with_media(
+            path,
+            "100",
+            "2026-08-05T10:00:00Z",
+            false,
+            &replacement,
+            "9007199254740993",
+        );
+        assert!(
+            coordinator
+                .save_game(&roots, &next.token, "100".into(), true)
+                .await
+                .unwrap_err()
+                .contains("recording identity changed")
+        );
+        assert!(coordinator.selected_snapshot(path).is_none());
+        let replacement_snapshot = coordinator.refresh(&roots, ORIGIN).await.unwrap();
+        assert_eq!(
+            replacement_snapshot.games[0].media_id.as_ref(),
+            Some(&replacement)
+        );
+        assert!(!replacement_snapshot.games[0].saved);
     }
 
     async fn signalled<T>(ready: oneshot::Receiver<T>) -> T {

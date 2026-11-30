@@ -65,16 +65,19 @@ async fn initialize_with_refresh(
     refresh: impl std::future::Future<Output = Result<DdragonStatus>>,
 ) {
     // Local assets are usable before the optional online patch check completes.
-    if let Ok(Some(cached)) = newest_cached_status(cache_directory) {
+    let cached = newest_cached_status(cache_directory).ok().flatten();
+    if let Some(cached) = &cached {
         *status
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cached;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cached.clone();
     }
-    let result = refresh.await;
-    let next = match result {
-        Ok(status) => status,
-        Err(error) => match newest_cached_status(cache_directory) {
-            Ok(Some(mut cached)) => {
+    let next = match (refresh.await, cached) {
+        // Keep the artwork URLs already supplied to the WebView. The refresh
+        // has populated the manifests for the next launch.
+        (Ok(_), Some(_)) => return,
+        (Ok(status), None) => status,
+        (Err(error), cached) => match cached {
+            Some(mut cached) => {
                 cached.error = Some(format!("using cached assets: {error}"));
                 cached
             }
@@ -129,6 +132,7 @@ pub async fn ensure_asset(
     if path.is_file() {
         return Ok(path);
     }
+    let mut alternate_keys = Vec::new();
     let champion_filename = if kind == "champion" {
         let ChampionIcon { filename, name_key } =
             champions.get(cache_directory, version, &cache_key)?;
@@ -141,10 +145,33 @@ pub async fn ensure_asset(
                 return Ok(candidate.clone());
             }
         }
+        alternate_keys.extend([name_key, id_key]);
         Some(filename)
     } else {
         None
     };
+    // History uses these images for recognition across recorded patches. A new
+    // manifest can coexist with usable artwork cached under the preceding patch.
+    let requested = version_key(version);
+    let mut previous = fs::read_dir(cache_directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|candidate| valid_version(candidate) && version_key(candidate) < requested)
+        .collect::<Vec<_>>();
+    previous.sort_unstable_by_key(|candidate| std::cmp::Reverse(version_key(candidate)));
+    for previous in previous {
+        let icons = cache_directory.join(previous).join("icons").join(kind);
+        if let Some(cached) = std::iter::once(&cache_key)
+            .chain(&alternate_keys)
+            .map(|key| icons.join(format!("{key}.png")))
+            .find(|path| path.is_file())
+        {
+            return Ok(cached);
+        }
+    }
     if !allow_network {
         bail!("Data Dragon network access is disabled");
     }
@@ -672,6 +699,65 @@ mod tests {
         assert_eq!(status.version.as_deref(), Some("15.10.1"));
         assert_eq!(status.item_count, 2);
         assert_eq!(status.champion_count, 1);
+    }
+
+    #[tokio::test]
+    async fn keeps_active_artwork_version_when_a_new_patch_arrives() {
+        let root = tempfile::tempdir().unwrap();
+        let write_patch = |version| {
+            let directory = root.path().join(version);
+            fs::create_dir(&directory).unwrap();
+            write_manifest(&directory.join("item.json"), &["Boots"]);
+            write_manifest(&directory.join("champion.json"), &["Syndra"]);
+            fs::write(directory.join("runesReforged.json"), br#"[{"id":8200}]"#).unwrap();
+        };
+        write_patch("16.22.1");
+        let status = RwLock::new(DdragonStatus::loading(root.path()));
+        initialize_with_refresh(root.path(), &status, async {
+            write_patch("16.23.1");
+            summarize_cache(root.path(), "16.23.1")
+        })
+        .await;
+        assert_eq!(status.read().unwrap().version.as_deref(), Some("16.22.1"));
+        assert_eq!(
+            newest_cached_status(root.path())
+                .unwrap()
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("16.23.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_rollover_uses_the_previous_cached_art_before_network() {
+        let root = tempfile::tempdir().unwrap();
+        let older = root.path().join("16.22.1/icons/item");
+        fs::create_dir_all(&older).unwrap();
+        let boots = older.join("1001.png");
+        fs::write(&boots, b"offline fixture").unwrap();
+        // A completed version check may have cached manifests without fetching any icons.
+        fs::create_dir(root.path().join("16.22.2")).unwrap();
+        let client = reqwest::Client::new();
+        let lookups = ChampionLookups::default();
+        let lookup = || {
+            ensure_asset(
+                &client,
+                root.path(),
+                &lookups,
+                "16.23.1",
+                "item",
+                "1001",
+                false,
+            )
+        };
+        assert_eq!(lookup().await.unwrap(), boots);
+
+        let new = root.path().join("16.23.1/icons/item");
+        fs::create_dir_all(&new).unwrap();
+        let current = new.join("1001.png");
+        fs::write(&current, b"exact patch fixture").unwrap();
+        assert_eq!(lookup().await.unwrap(), current);
     }
 
     #[test]

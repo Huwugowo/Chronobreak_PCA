@@ -97,7 +97,11 @@ The cached catalog is bound to its captured approval; a different approval
 requires full discovery even when only an incremental notification arrives.
 Preparation publishes the entire pending catalog's small metadata/final-result
 card facts before importing any full journal. Card freshness has its own source
-stamp and `history_ready` status; it does not imply replay readiness. Journal
+stamp and `history_ready` status. After the card facts commit, desktop preparation
+notifies Match History when the catalog differs from the accepted snapshot.
+History reconciles that snapshot and reruns the current filtered page at its
+existing cursor. A new publication hint can interrupt replay preparation between
+bounded units so that an older replay import cannot delay new card facts. Journal
 imports retain validated card facts between bounded batches. A real result or
 source change must revalidate those facts rather than preserving old enrichment.
 Each preparation unit streams at most 32 committed journal batches into one
@@ -136,9 +140,11 @@ settles as unavailable for its source version without blocking later recordings.
 Catalog identity depends on actual library membership/basic metadata, rather
 than a window-specific admission token. Source fingerprints include both final
 result files, metadata other than the saved flag, the observation manifest and
-journal generation. Favorite changes update the catalog without invalidating
-prepared match facts. UI admission still checks the accepted filesystem
-snapshot and selected root.
+journal generation. A checked favorite change amends the accepted snapshot
+under its existing token. The saved flag is independent of the catalog key.
+History uses the accepted snapshot for saved flags and Favorites membership.
+The observer skips SQLite work for a change limited to Saved on an already
+prepared recording. UI admission checks the accepted snapshot and root.
 Reset holds the same writer lock through quarantine/replacement; subsequent
 preparation rebuilds from the recording sources. Source files remain authoritative.
 
@@ -151,18 +157,25 @@ settle as unavailable for that source version rather than endless UI polling.
 
 Ordinary recording/catalog status commands are read-only. Explicit maintenance
 remains a separate write operation. History queries, scopes, event windows and
-overlay pages read local SQLite. The viewer mounts media independently while
-optional details finish. Prepared notifications refresh mounted history and
-matching replay details without remounting the video.
+overlay pages read local SQLite. The viewer mounts media independently and
+reads final recording facts separately from timeline and overlay reads. A
+checked facts change refreshes the matching viewer and affected History rows.
+An LP-only receipt refreshes the displayed match group. Replay preparation
+notices reuse healthy scopes, windows and overlay data on the same revision.
 History status polling refreshes queries when card readiness or full preparation
 changes, not after unchanged pending responses. Background refreshes retain the
 foreground loading state, and equal roster contents retain their mounted nodes.
 Known stale card facts are withheld until their source stamp is validated again.
 
 At desktop startup, Data Dragon publishes the newest complete local manifest
-cache before awaiting its online version check. Cached card and replay artwork
-can therefore render immediately. The background check can refresh the cache;
-failure retains the existing offline-cache/placeholder behavior.
+cache before awaiting its online version check. A background patch check can
+cache newer manifests without changing the window's active artwork URLs.
+On a cache miss, the artwork route checks cached keys in earlier patches before
+requesting the asset remotely. Only exact-patch responses receive the immutable
+cache directive. Match History prepares approaching cards independently and
+reveals each when its checked facts and local artwork are ready. After 400 ms an
+approaching card can show available content and remain playable while late facts
+or artwork settle.
 
 Scoreboard enrichment begins during idle time after the compact replay overlay,
 before the first TAB press. Its panel stays mounted while hidden so its existing

@@ -12,6 +12,8 @@ pub(super) const CLIP_HINT_LIMIT: usize = 256;
 #[derive(Clone, Default)]
 pub(super) struct Changes {
     pub rescan: bool,
+    // A cache creation can come from the same preparation unit that observes it.
+    pub cache_created: bool,
     // Unscoped clip hints can invalidate the library snapshot without waking League preparation.
     pub clips: bool,
     pub clip_ids: BTreeSet<ClipId>,
@@ -27,7 +29,7 @@ impl Changes {
         }
     }
     pub fn is_empty(&self) -> bool {
-        !self.rescan && self.bundles.is_empty() && self.ranked_lp.is_empty()
+        !self.rescan && !self.cache_created && self.bundles.is_empty() && self.ranked_lp.is_empty()
     }
     pub fn merge(&mut self, other: Self) {
         let clips = self.clips || other.clips;
@@ -45,6 +47,7 @@ impl Changes {
         }
         self.clips = clips;
         self.clip_ids = clip_ids;
+        self.cache_created |= other.cache_created;
         for (bundle, discover) in other.bundles {
             *self.bundles.entry(bundle).or_default() |= discover;
         }
@@ -86,11 +89,11 @@ impl Changes {
             }
             if path == database {
                 // Ordinary SQLite/WAL writes are not source changes. Replacement is.
-                if matches!(
+                if matches!(event.kind, EventKind::Create(_)) {
+                    self.cache_created = true;
+                } else if matches!(
                     event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Remove(_)
-                        | EventKind::Modify(ModifyKind::Name(_))
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
                 ) {
                     *self = Self::all();
                 }
@@ -201,6 +204,12 @@ impl Watch {
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
             .unwrap_or_else(|_| Changes::all())
+    }
+
+    pub fn has_publication(&self) -> bool {
+        self.pending.lock().is_ok_and(|pending| {
+            pending.rescan || pending.bundles.values().any(|discover| *discover)
+        })
     }
 }
 

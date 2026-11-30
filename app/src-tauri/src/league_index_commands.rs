@@ -577,12 +577,11 @@ pub(crate) async fn league_recording_facts(
     let bundle = game_timestamp.clone();
     state
         .library
-        .index_job(
+        .recording_facts_job(
             Arc::clone(&state.roots),
             &snapshot_token,
-            Some(&game_timestamp),
-            false,
-            move |root, snapshot, _| {
+            &game_timestamp,
+            move |root, snapshot| {
                 let descriptor = selected_media(root, snapshot, &bundle)?;
                 library::league_facts(root, &bundle, &descriptor.media_timeline.media_id)
             },

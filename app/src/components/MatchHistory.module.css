@@ -87,6 +87,10 @@
   transition: background-color var(--motion-fast);
 }
 
+.matchItem[data-preparing] {
+  visibility: hidden;
+}
+
 .matchItem:hover:has(.matchOpen:not(:disabled)),
 .matchItem:has(.matchOpen:focus-visible) {
   --match-highlight: 4%;

@@ -38,10 +38,11 @@ export type ReplayDataState = {
 export function replayDetailsStatus(data: ReplayDataState, overlay: OverlayState,
   scope: SourceScope | undefined, window: ReplayWindow | null, scheduled = false): "loading" | "ready" | "limited" | "unavailable" {
   const currentOverlay = scope && overlay.scope && sameSource(scope.source, overlay.scope.source) ? overlay : null;
-  if (scheduled || data.initializing || Object.values(data.loading).some(Boolean) || currentOverlay?.status === "loading") return "loading";
+  if (scheduled || data.loading.index || data.loading.scopes || data.loading.window || currentOverlay?.status === "loading") return "loading";
   const facts = data.facts;
   const useful = !!(facts && (facts.local_player_name || facts.league_match || facts.league_result)) || !!window
     || !!(currentOverlay && (currentOverlay.sampleCount || currentOverlay.identities.length));
+  if (!window && !currentOverlay?.sampleCount && (data.initializing || data.loading.facts)) return "loading";
   const failed = data.factsError || data.windowError || data.error || data.indexing === "unavailable" || currentOverlay?.status === "error";
   if (failed) return useful ? "limited" : "unavailable";
   return useful ? "ready" : "unavailable";
@@ -74,6 +75,8 @@ export class ReplayDataController {
   private listeners = new Set<(state: ReplayDataState) => void>();
   private closed = false;
   private initPromise: Promise<void> | null = null;
+  private factsPromise: Promise<void> | null = null;
+  private factsDirty = false;
   private readyRevision: string | null = null;
   private initGeneration = 0;
   private windowGeneration = 0;
@@ -112,23 +115,26 @@ export class ReplayDataController {
   }
   private async read<T>(work: (token: string) => Promise<T>): Promise<T> { return this.api.readReplay(work); }
 
-  initialize(reuseRevision: string | null = null): Promise<void> {
+  async initialize(): Promise<void> {
+    await Promise.all([this.initializeTimeline(null), this.factsPromise ?? this.refreshFacts()]);
+  }
+
+  private initializeTimeline(reuseRevision: string | null): Promise<void> {
     if (this.closed) return Promise.resolve();
     if (this.initPromise) return this.initPromise;
     const generation = ++this.initGeneration;
     this.publish({ initializing: true });
-    this.initPromise = this.runInitialization(generation, reuseRevision).finally(() => {
+    this.initPromise = this.readTimeline(generation, reuseRevision).finally(() => {
       if (this.currentInit(generation)) { this.initPromise = null; this.publish({ initializing: false }); }
     });
     return this.initPromise;
   }
 
-  /** A late result can arrive after facts were read but before initialization settles. */
   async prepared(): Promise<boolean> {
     if (this.initPromise) await this.initPromise;
     if (this.closed) return false;
     const revision = this.state.indexing === "ready" && !this.state.windowError ? this.readyRevision : null;
-    await this.initialize(revision);
+    await this.initializeTimeline(revision);
     if (this.closed || this.state.indexing !== "ready") return false;
     if (revision !== null && revision === this.readyRevision) return false;
     if (this.latestWindow) this.requestWindow(this.latestWindow);
@@ -144,22 +150,38 @@ export class ReplayDataController {
     });
   }
 
-  private async runInitialization(generation: number, reuseRevision: string | null) {
-    this.publish({ error: null });
+  /** Coalesce receipts that arrive after the current read captured its input. */
+  refreshFacts(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.factsPromise) {
+      this.factsDirty = true;
+      return this.factsPromise;
+    }
+    this.factsPromise = Promise.resolve().then(() => this.readFacts());
+    return this.factsPromise;
+  }
+
+  private async readFacts() {
     this.setLoading("facts", true);
     try {
-      const facts = await this.read(token => this.api.loadRecordingFacts(token, this.api.gameTimestamp, this.api.mediaId));
-      if (this.currentInit(generation)) this.publish({ facts, factsError: null });
-    } catch (error) {
-      if (this.currentInit(generation)) {
-        const message = errorText(error);
-        this.publish({ factsError: message });
+      while (!this.closed) {
+        this.factsDirty = false;
+        try {
+          const facts = await this.api.readReplay(token => this.api.loadRecordingFacts(token, this.api.gameTimestamp, this.api.mediaId), "facts");
+          this.publish({ facts, factsError: null });
+        } catch (error) {
+          this.publish({ factsError: errorText(error) });
+        }
+        if (!this.factsDirty) break;
       }
     } finally {
-      if (this.currentInit(generation)) this.setLoading("facts", false);
+      this.factsPromise = null;
+      this.setLoading("facts", false);
     }
-    if (!this.currentInit(generation)) return;
+  }
 
+  private async readTimeline(generation: number, reuseRevision: string | null) {
+    this.publish({ error: null });
     this.setLoading("index", true);
     this.publish({ indexing: "pending" });
     let revision: string | null;

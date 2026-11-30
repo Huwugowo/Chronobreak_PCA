@@ -89,6 +89,8 @@ pub(crate) struct LibrarySnapshot {
     pub token: String,
     pub games: Vec<GameSummary>,
     #[serde(skip)]
+    pub saved_media: Arc<HashSet<MediaId>>,
+    #[serde(skip)]
     pub catalog_key: String,
     #[serde(skip)]
     pub match_count: usize,
@@ -539,6 +541,13 @@ pub(crate) fn finish_library_snapshot(
         clip_count: 0,
     };
     let games: Vec<_> = inventory.into_iter().filter(usable_recording).collect();
+    let saved_media = Arc::new(
+        games
+            .iter()
+            .filter(|game| game.saved)
+            .filter_map(|game| game.media_id.clone())
+            .collect(),
+    );
     let catalog_key = crate::league_index::catalog_key(&games)?;
     let match_count = games
         .iter()
@@ -600,6 +609,7 @@ pub(crate) fn finish_library_snapshot(
     Ok(LibrarySnapshot {
         token,
         games,
+        saved_media,
         catalog_key,
         match_count,
         clips,
@@ -840,10 +850,14 @@ pub(crate) fn replay_descriptor(
 /// Publication owns codec/sample validation; this rejects unreadable, non-media
 /// and truncated opening boxes, not arbitrary later bitstream corruption.
 fn recording_video_size(directory: &Path) -> Result<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let mut file =
         fs::File::open(directory.join(VIDEO_MP4)).context("recording video is unavailable")?;
+    checked_video_size(&mut file)
+}
+
+fn checked_video_size(file: &mut fs::File) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let info = file
         .metadata()
         .context("could not inspect recording video")?;
@@ -977,7 +991,17 @@ pub(crate) fn storage_usage(output_directory: &Path) -> Result<(StorageUsage, Re
     Ok((usage, archived))
 }
 
+#[cfg(test)]
 pub(crate) fn save_game(owner: &LibraryMutation, timestamp: &str, saved: bool) -> Result<()> {
+    save_game_checked(owner, timestamp, None, saved)
+}
+
+pub(crate) fn save_game_checked(
+    owner: &LibraryMutation,
+    timestamp: &str,
+    expected: Option<&MediaId>,
+    saved: bool,
+) -> Result<()> {
     if !valid_game_id(timestamp) {
         bail!("invalid game identifier");
     }
@@ -988,6 +1012,21 @@ pub(crate) fn save_game(owner: &LibraryMutation, timestamp: &str, saved: bool) -
         open_regular(&metadata_path, false, false)
             .context("incomplete recordings cannot be saved")?,
     )?;
+    let _video = if let Some(expected) = expected {
+        anyhow::ensure!(
+            &metadata.media_id == expected,
+            "recording identity changed since scan"
+        );
+        let mut video = open_regular(&game.path.join(VIDEO_MP4), false, false)
+            .context("recording video is unavailable")?;
+        checked_video_size(&mut video)?;
+        Some(video)
+    } else {
+        None
+    };
+    if metadata.saved == saved {
+        return Ok(());
+    }
     metadata.saved = saved;
     let mut bytes = serde_json::to_vec_pretty(&metadata).context("failed to serialize metadata")?;
     bytes.push(b'\n');
@@ -1488,10 +1527,10 @@ pub(crate) mod tests {
     // The disposable index tests need committed source observations.  This is
     // deliberately a source fixture: no library-facing snapshot or replay
     // projection is written alongside the recording media.
-    fn write_index_source_fixture(directory: &Path) {
+    fn write_index_source_fixture(directory: &Path, media_id: &MediaId) {
         use chronobreak_league_data::observation as obs;
         let source = obs::SourceEpoch {
-            media_id: MediaId::parse(MEDIA_ID).unwrap(),
+            media_id: media_id.clone(),
             run_id: MediaId::parse("123e4567-e89b-42d3-a456-426614174001").unwrap(),
             epoch: 0,
         };
@@ -1662,15 +1701,34 @@ pub(crate) mod tests {
         recorded_at: &str,
         saved: bool,
     ) -> PathBuf {
+        write_game_with_media(
+            root,
+            timestamp,
+            recorded_at,
+            saved,
+            &MediaId::parse(MEDIA_ID).unwrap(),
+        )
+    }
+
+    fn write_game_with_media(
+        root: &Path,
+        timestamp: &str,
+        recorded_at: &str,
+        saved: bool,
+        media_id: &MediaId,
+    ) -> PathBuf {
         let game = root.join("games").join(timestamp);
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(VIDEO_MP4), RECORDING_VIDEO).unwrap();
-        let media_timeline = serde_json::to_value(timeline()).unwrap();
+        let media_timeline = MediaTimelineV2 {
+            media_id: media_id.clone(),
+            ..timeline()
+        };
         fs::write(
             game.join(METADATA_JSON),
             serde_json::to_vec(&json!({
                 "schema_version": 2,
-                "media_id": MEDIA_ID,
+                "media_id": media_id,
                 "media_timeline": media_timeline,
                 "recorded_at": recorded_at,
                 "game_mode": "CLASSIC",
@@ -1699,7 +1757,7 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        write_index_source_fixture(&game);
+        write_index_source_fixture(&game, media_id);
         game
     }
 
@@ -1709,13 +1767,30 @@ pub(crate) mod tests {
         recorded_at: &str,
         saved: bool,
     ) -> PathBuf {
-        let game = write_game(root, timestamp, recorded_at, saved);
+        write_matched_game_with_media(
+            root,
+            timestamp,
+            recorded_at,
+            saved,
+            &MediaId::parse(MEDIA_ID).unwrap(),
+            "9007199254740993",
+        )
+    }
+
+    pub(crate) fn write_matched_game_with_media(
+        root: &Path,
+        timestamp: &str,
+        recorded_at: &str,
+        saved: bool,
+        media_id: &MediaId,
+        game_id: &str,
+    ) -> PathBuf {
+        let game = write_game_with_media(root, timestamp, recorded_at, saved, media_id);
+        let mut candidate = crate::league_match::fixture(media_id);
+        candidate["game_id"] = game_id.into();
         fs::write(
             game.join("league_match.json"),
-            serde_json::to_vec(&crate::league_match::fixture(
-                &MediaId::parse(MEDIA_ID).unwrap(),
-            ))
-            .unwrap(),
+            serde_json::to_vec(&candidate).unwrap(),
         )
         .unwrap();
         game

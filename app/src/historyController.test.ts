@@ -13,6 +13,78 @@ const deferred = <T>() => { let resolve!: (value: T) => void; let reject!: (erro
 const flush = async () => { for (let n = 0; n < 8; n++) await Promise.resolve(); };
 afterEach(() => vi.useRealTimers());
 
+it("keeps a Favorites group while any split is saved, and removes it locally on the last page", async () => {
+  vi.useFakeTimers();
+  const o = origin("A", 1);
+  const first = { ...game, saved: true, recorded_at: "2026-08-05T10:00:00Z" };
+  const split = { ...first, timestamp: "101", recorded_at: "2026-08-06T10:00:00Z",
+    media_id: parseMediaId("9c82b929-7c85-4c27-a6d0-000000000101") };
+  const accepted = { ...page(), rows: [{ game: split, media_id: split.media_id, stats: {} as never, index_status: "ready" }] };
+  const api = { current: () => true, catalog: vi.fn(async (token: string) => catalog(token)), recording: vi.fn(),
+    history: vi.fn(async () => accepted) };
+  const controller = new HistoryController(api);
+  try {
+    controller.setContext(o, [first, split]);
+    controller.setQuery({ limit: 50, saved_only: true });
+    await vi.advanceTimersByTimeAsync(4);
+    const unsavedSplit = { ...split, saved: false };
+    controller.setContext(o, [first, unsavedSplit]);
+    expect(controller.value.page?.rows[0].game.saved).toBe(false);
+    expect(api.history).toHaveBeenCalledOnce();
+    controller.setContext(o, [{ ...first, saved: false }, unsavedSplit]);
+    expect(controller.value.page?.rows).toEqual([]);
+    expect(api.history).toHaveBeenCalledOnce();
+    expect(api.catalog).toHaveBeenCalledOnce();
+  } finally { controller.close(); }
+});
+
+it("supersedes an in-flight Favorites result when a saved group can enter its page", async () => {
+  vi.useFakeTimers();
+  const o = origin("A", 1);
+  const unsaved = { ...game, saved: false, recorded_at: "2026-08-05T10:00:00Z" };
+  const saved = { ...unsaved, saved: true };
+  const held = deferred<HistoryPage>();
+  const admitted = { ...page(), rows: [{ game: saved, media_id: saved.media_id!, stats: {} as never, index_status: "ready" }] };
+  const api = { current: () => true, catalog: vi.fn(async (token: string) => catalog(token)), recording: vi.fn(),
+    history: vi.fn().mockReturnValueOnce(held.promise).mockResolvedValueOnce(admitted), observeQuery: vi.fn() };
+  const controller = new HistoryController(api);
+  try {
+    controller.setContext(o, [unsaved]);
+    controller.setQuery({ limit: 50, saved_only: true });
+    await vi.advanceTimersByTimeAsync(4);
+    controller.setContext(o, [saved]);
+    held.resolve(page());
+    await flush();
+    expect(controller.value.page).toBe(admitted);
+    expect(api.history).toHaveBeenCalledTimes(2);
+    expect(api.catalog).toHaveBeenCalledOnce();
+    expect(api.observeQuery).toHaveBeenCalledWith(expect.objectContaining({ kind: "history_query_superseded" }));
+  } finally { controller.close(); }
+});
+
+it("refreshes LP only for a displayed match group, including a different recording part", async () => {
+  vi.useFakeTimers();
+  const sameMatch = { ...game, timestamp: "101", media_id: parseMediaId("9c82b929-7c85-4c27-a6d0-000000000101") };
+  const anotherMatch = { ...game, timestamp: "102", media_id: parseMediaId("9c82b929-7c85-4c27-a6d0-000000000102"), match_group: "b".repeat(64) };
+  const row = { game, media_id: game.media_id!, stats: {} as never, index_status: "ready" };
+  const api = { current: () => true,
+    catalog: async (token: string) => catalog(token), recording: vi.fn(),
+    history: vi.fn(async () => ({ ...page(), rows: [row] })) };
+  const controller = new HistoryController(api);
+  try {
+    controller.setContext(origin("A", 1), [game, sameMatch, anotherMatch]);
+    controller.setQuery({ limit: 50, saved_only: true });
+    await vi.advanceTimersByTimeAsync(4);
+    expect(api.history).toHaveBeenCalledOnce();
+    controller.rankedLpPrepared([anotherMatch.media_id]);
+    await flush();
+    expect(api.history).toHaveBeenCalledOnce();
+    controller.rankedLpPrepared([sameMatch.media_id]);
+    await flush();
+    expect(api.history).toHaveBeenCalledTimes(2);
+  } finally { controller.close(); }
+});
+
 it("settles card loading before replay preparation and ignores unchanged background polls", async () => {
   vi.useFakeTimers();
   let progress = { media_id: game.media_id!, status: "pending", batches: 0, position: null, tail_bytes: 0, history_ready: false };

@@ -1,6 +1,6 @@
 import type { LibraryOrigin } from "./libraryController";
 import { libraryError } from "./libraryController";
-import type { CatalogPage, HistoryPage, HistoryQuery, ImportProgress } from "./leagueIndex";
+import type { CatalogPage, HistoryCursor, HistoryPage, HistoryQuery, ImportProgress } from "./leagueIndex";
 import type { GameSummary } from "./types";
 
 // Per-recording limitations permit continued imports; a failed operation ends
@@ -30,6 +30,8 @@ type Dependencies = {
 };
 const needsPreparation = (progress: ImportProgress) =>
   progress.status === "pending" || (progress.status === "ready" && progress.history_ready === false);
+const afterCursor = (part: HistoryCursor, cursor: HistoryCursor) => part.recorded_at < cursor.recorded_at ||
+  (part.recorded_at === cursor.recorded_at && part.media_id > cursor.media_id);
 
 /** Read-only preparation status and short queries; the backend owns all imports. */
 export class HistoryController {
@@ -81,7 +83,11 @@ export class HistoryController {
     const wasSuspended = this.suspended;
     this.suspended = false;
     if (suspended) origin = null;
-    if (!wasSuspended && sameRoot && origin && origin.request === previous.request && origin.token === previous.token) return;
+    if (!wasSuspended && sameRoot && origin && origin.request === previous.request && origin.token === previous.token) {
+      const context = this.context!;
+      if (games !== context.games) this.reconcileSaved(context, games);
+      return;
+    }
     if (!origin && !this.context) return;
     if (this.queryPending) this.observeQuery("history_query_replaced", this.queryGeneration, this.queryActionId);
     this.context = origin ? {
@@ -100,14 +106,77 @@ export class HistoryController {
       laterPage: !!retainedPage && this.state.laterPage });
     this.schedule();
   }
+
+  private reconcileSaved(context: Context, games: GameSummary[]) {
+    const oldGames = context.games;
+    const changed = games.filter(game => game.saved !== context.acceptedGames.get(game.timestamp)?.saved);
+    context.games = games;
+    context.acceptedGames = new Map(games.map(game => [game.timestamp, game]));
+    if (!changed.length) return;
+
+    const page = this.state.page;
+    const removed = new Set<string>();
+    let needsQuery = false;
+    if (this.query.saved_only && !this.queryPending) {
+      for (const group of new Set(changed.map(part => part.match_group))) {
+        if (!group) continue;
+        const parts = games.filter(part => part.match_group === group);
+        const qualifies = parts.some(part => part.saved);
+        if (qualifies === oldGames.some(part => part.match_group === group && part.saved)) continue;
+        const head = parts.reduce<HistoryCursor | null>((newest, part) => {
+          if (!part.media_id) return newest;
+          const key = { media_id: part.media_id, recorded_at: part.recorded_at };
+          return !newest || afterCursor(newest, key) ? key : newest;
+        }, null);
+        if (head && this.query.after && !afterCursor(head, this.query.after)) continue;
+        if (this.queryActive || !page || this.state.error) {
+          needsQuery = true;
+          break;
+        }
+        const visible = page.rows.some(row => row.game.match_group === group);
+        if (qualifies) needsQuery ||= !head || !page.next || !afterCursor(head, page.next);
+        else if (page.next) needsQuery ||= visible || !head || afterCursor(head, page.next);
+        else if (visible) removed.add(group);
+      }
+    }
+
+    if (page) {
+      const rows = page.rows.filter(row => !removed.has(row.game.match_group!)).map(row => {
+        const saved = context.acceptedGames.get(row.game.timestamp)?.saved;
+        return saved === undefined || saved === row.game.saved ? row : { ...row, game: { ...row.game, saved } };
+      });
+      if (rows.length !== page.rows.length || rows.some((row, index) => row !== page.rows[index]))
+        this.publish({ page: { ...page, rows } });
+    }
+    // A query dispatched before the receipt must never publish older Favorites membership.
+    if (needsQuery) this.requestQuery(this.queryActionId, true);
+  }
   prepared(media?: readonly string[]) {
     if (!this.context || !this.current(this.context)) return;
     if (media) {
       const changed = new Set(media);
-      if (!this.context.games.some(game => game.media_id && changed.has(game.media_id))) return;
+      const matches = this.context.games.filter(game => game.media_id && changed.has(game.media_id));
+      if (!matches.length) return;
+      const { queue, queue_id, outcome, champion, mode, search, participant_riot_id, player_riot_id,
+        tags, event_kind, stolen, minimum_kill_streak, role } = this.query;
+      const affectsMembership = queue != null || queue_id != null || outcome != null || champion != null || mode != null ||
+        search != null || participant_riot_id != null || player_riot_id != null || !!tags?.length || event_kind != null ||
+        stolen != null || minimum_kill_streak != null || role != null;
+      if (!affectsMembership && !this.groupsOnCurrentPage(matches)) return;
     }
     this.context.revision++;
     this.refreshQuery();
+  }
+  rankedLpPrepared(media: readonly string[]) {
+    const matches = this.context?.games.filter(game => game.media_id && media.includes(game.media_id)) ?? [];
+    if (!this.groupsOnCurrentPage(matches)) return;
+    this.prepared(media);
+  }
+  private groupsOnCurrentPage(matches: readonly GameSummary[]) {
+    const page = this.state.page;
+    if (!page || this.queryActive || this.queryPending) return true;
+    const groups = new Set(page.rows.map(row => row.game.match_group));
+    return matches.some(game => groups.has(game.match_group));
   }
   setQuery(query: HistoryQuery, actionId?: string) {
     this.query = { ...query, after: null, limit: 50 };
@@ -151,15 +220,17 @@ export class HistoryController {
       }
       // SQL results cannot admit new media or overwrite the accepted scan.
       const seen = new Set<string>();
-      for (const row of page.rows) {
+      const rows = page.rows.map(row => {
         const game = context.acceptedGames.get(row.game.timestamp);
         const group = row.game.match_group;
         if (!group || seen.has(group) || game?.match_group !== group || game.media_id !== row.media_id)
           throw new Error("History recording changed since the scan");
         seen.add(group);
-      }
+        return row.game.saved === game.saved ? row : { ...row, game: { ...row.game, saved: game.saved } };
+      });
       context.queriedRevision = revision;
-      this.publish({ page, laterPage: !!query.after, loading: false, error: null });
+      const accepted = rows.some((row, index) => row !== page.rows[index]) ? { ...page, rows } : page;
+      this.publish({ page: accepted, laterPage: !!query.after, loading: false, error: null });
       this.observeQuery("history_query_admitted", generation, actionId, page.rows.length);
     }).catch(error => {
       this.observeQuery("history_query_error", generation, actionId);

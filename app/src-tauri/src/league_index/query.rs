@@ -4,6 +4,7 @@ use obs::events::{ActorRole, EventRevision};
 
 pub(super) const MAX_WINDOW_ROWS: usize = 512;
 pub(super) const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const INDEXED_SAVED_PREDICATE: &str = "(COALESCE(?14,0)=0 OR EXISTS(SELECT 1 FROM recordings part WHERE part.match_group=g.match_group AND part.saved=1))";
 macro_rules! ranked_lp_projection {
     () => {
         "
@@ -318,6 +319,7 @@ pub(crate) struct HistoryRow {
     pub ranked_lp_delta: Option<i32>,
     pub stats: HistoryStats,
     pub index_status: String,
+    pub history_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,20 +614,26 @@ impl Index {
         Ok(output)
     }
 
+    #[cfg(test)]
     pub(crate) fn history(&self, query: &HistoryQuery, catalog_size: usize) -> Result<HistoryPage> {
-        self.history_query(query, catalog_size)
+        self.history_query(query, catalog_size, None)
     }
 
     pub(crate) fn history_for_snapshot(
         &self,
         query: &HistoryQuery,
         catalog_size: usize,
-        _snapshot: &library::LibrarySnapshot,
+        snapshot: &library::LibrarySnapshot,
     ) -> Result<HistoryPage> {
-        self.history(query, catalog_size)
+        self.history_query(query, catalog_size, Some(snapshot))
     }
 
-    fn history_query(&self, query: &HistoryQuery, catalog_size: usize) -> Result<HistoryPage> {
+    fn history_query(
+        &self,
+        query: &HistoryQuery,
+        catalog_size: usize,
+        snapshot: Option<&library::LibrarySnapshot>,
+    ) -> Result<HistoryPage> {
         ensure!(query.limit > 0 && query.limit <= 50, "history page limit");
         ensure!(
             query.played_champions.len() <= 200,
@@ -692,6 +700,25 @@ impl Index {
             legacy_sql = HISTORY_SQL.replace(ranked_lp_projection!(), "NULL");
             &legacy_sql
         };
+        let saved_media = snapshot
+            .filter(|_| query.saved_only == Some(true))
+            .map(|snapshot| serde_json::to_string(snapshot.saved_media.as_ref()))
+            .transpose()?;
+        let saved_sql;
+        let sql = if saved_media.is_some() {
+            saved_sql = sql.replace(
+                INDEXED_SAVED_PREDICATE,
+                "g.match_group IN (SELECT part.match_group FROM json_each(?14) favorite
+                    CROSS JOIN recordings part ON part.media_id=favorite.value)",
+            );
+            &saved_sql
+        } else {
+            sql
+        };
+        let saved_filter: &dyn rusqlite::ToSql = match &saved_media {
+            Some(media) => media,
+            None => &query.saved_only,
+        };
         let tagged_sql;
         let sql = if filter_tags {
             tagged_sql = sql
@@ -737,7 +764,7 @@ impl Index {
             &role,
             &limit,
             &query.mode,
-            &query.saved_only,
+            saved_filter,
             &query.search,
             &queue_in,
             &queue_out,
@@ -776,7 +803,10 @@ impl Index {
                 HistoryStats::unavailable()
             };
             let mut game: GameSummary = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            game.saved = row.get(7)?;
+            game.saved = match snapshot {
+                Some(snapshot) => snapshot.saved_media.contains(&media),
+                None => row.get(7)?,
+            };
             if current {
                 game.league_result = result.as_ref().map(ResultFile::summary);
             }
@@ -790,6 +820,7 @@ impl Index {
                 game,
                 ranked_lp_delta: row.get(8)?,
                 stats,
+                history_ready: current,
                 index_status: if current {
                     row.get(3)?
                 } else {

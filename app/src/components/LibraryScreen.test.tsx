@@ -16,6 +16,69 @@ vi.mock("../managedClips", async original => ({ ...await original<typeof import(
 
 afterEach(() => { document.body.replaceChildren(); vi.useRealTimers(); });
 
+it("reveals each nearby card with its checked facts and decoded artwork, with a bounded partial card", async () => {
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const games = ["Ahri", "Lux"].map((champion, index): GameSummary => ({
+    timestamp: String(100 + index), media_id: `9c82b929-7c85-4c27-a6d0-00000000010${index}` as GameSummary["media_id"],
+    match_group: String(index).repeat(64), champion, game_mode: "Ranked Solo", recorded_at: "2026-11-22T12:00:00Z",
+    duration_ms: 180_000, kills: 7, deaths: 3, assists: 2, summoner_spells: [], keystone_id: null,
+    items: [], participants: [], saved: false, incomplete: false, video_size_bytes: 1, video_available: true, league_result: null,
+  }));
+  const stats = { source: "final_eog" as const, kills: 7, deaths: 3, assists: 2, items: [1001],
+    summoner_spells: null, keystone_id: null, secondary_style: null, creep_score: 136, duration_seconds: 180,
+    evidence: null, final_evidence: null, game_tick: null };
+  const rows = games.map((game, index) => ({ game, media_id: game.media_id!,
+    stats: index ? { ...stats, source: "unavailable" as const } : stats, index_status: "pending", history_ready: true }));
+  const [history, setHistory] = createSignal<HistoryState>({ page: null, loading: true, indexing: true,
+    initializing: true, error: null, indexIssue: null, laterPage: false });
+  let releaseAhri!: () => void;
+  const ahri = new Promise<void>(resolve => { releaseAhri = resolve; });
+  const decode = vi.fn(function (this: HTMLImageElement) {
+    return this.src.includes("/champion/Lux") ? new Promise<void>(() => {}) : this.src.includes("/champion/Ahri") ? ahri : Promise.resolve();
+  });
+  const originalDecode = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "decode");
+  Object.defineProperty(HTMLImageElement.prototype, "decode", { configurable: true, value: decode });
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: (entries: { target: Element; isIntersecting: boolean }[]) => void) {}
+    observe(target: Element) { this.callback([{ target, isIntersecting: true }]); }
+    unobserve() {}
+    disconnect() {}
+  });
+  const dispose = render(() => <LibraryScreen tab="games" games={games} clips={[]} history={history()}
+    ddragon={{ state: "ready", version: "16.22.1", asset_base_url: "http://assets.test", item_count: 1,
+      champion_count: 2, cache_directory: "", error: null }} actionable={true} snapshotOrigin={null}
+    busyId={null} onOpenGame={() => {}} onToggleSaved={() => {}} onDeleteGame={() => {}}
+    onOpenClip={() => {}} onDeleteClip={() => {}} onOpenClipsFolder={() => {}} />, host);
+  try {
+    const cardFor = (champion: string) => host.querySelector(`[aria-label^="Open ${champion}"]`)!.closest("article")!;
+    const ahriCard = cardFor("Ahri"), luxCard = cardFor("Lux");
+    expect(ahriCard.hasAttribute("data-preparing")).toBe(true);
+    expect(ahriCard.querySelector("img")?.getAttribute("loading")).toBe("eager");
+    await vi.advanceTimersByTimeAsync(100);
+    setHistory({ ...history(), loading: false, initializing: false,
+      page: { rows, next: null, indexed_recordings: 2, catalog_recordings: 2, unknown_recordings: 0 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ahriCard.hasAttribute("data-preparing")).toBe(true);
+    expect(luxCard.hasAttribute("data-preparing")).toBe(true);
+    expect(decode.mock.instances.some(image => image.src.endsWith("/champion/Lux"))).toBe(true);
+    releaseAhri();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ahriCard.hasAttribute("data-preparing")).toBe(false);
+    expect(ahriCard.textContent).toContain("CS 136");
+    expect(luxCard.hasAttribute("data-preparing")).toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(luxCard.hasAttribute("data-preparing")).toBe(false);
+    expect(cardFor("Ahri")).toBe(ahriCard);
+  } finally {
+    dispose();
+    vi.unstubAllGlobals();
+    if (originalDecode) Object.defineProperty(HTMLImageElement.prototype, "decode", originalDecode);
+    else Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+  }
+});
+
 it("shows signed ranked LP beside the outcome without replacing a mounted card or its images", () => {
   const host = document.createElement("div");
   document.body.append(host);
@@ -550,7 +613,7 @@ it("suggests played champions locally and applies only explicit choices", async 
   expect(onQuery).toHaveBeenLastCalledWith(expect.objectContaining({ played_champions: ["Kai'Sa"] }));
   onQuery.mockClear(); type("no current selection");
   setOrigin({ root: "B", rootEpoch: 2, request: 2, token: "b", navigation: 2 });
-  expect(onQuery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ played_champions: ["Kai'Sa"] }));
+  expect(onQuery).not.toHaveBeenCalled();
   button("Clear all").click();
   expect(onQuery).toHaveBeenLastCalledWith({ limit: 50 });
   expect(favorites.getAttribute("aria-pressed")).toBe("false");

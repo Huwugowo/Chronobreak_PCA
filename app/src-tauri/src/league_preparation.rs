@@ -1,6 +1,6 @@
 //! Window-independent, resumable preparation. No media decoder or WebView is needed.
 use crate::{
-    league_index::{self, Index, RankedLpProjection},
+    league_index::{self, ImportProgress, Index, RankedLpProjection},
     library,
     playback_file::ApprovedRoot,
 };
@@ -23,9 +23,17 @@ use changes::{Changes, Watch};
 struct Preparation {
     approved: Option<ApprovedRoot>,
     games: Option<Vec<library::GameSummary>>,
-    completed: HashMap<PathBuf, String>,
+    completed: HashMap<PathBuf, (String, ImportProgress)>,
+    facts: HashMap<PathBuf, [u8; 32]>,
     ranked_lp: HashMap<String, (String, Option<i32>)>,
     catalog_changed: bool,
+    announced_catalog_token: Option<String>,
+}
+
+enum PreparedNotice<'a> {
+    Catalog,
+    Facts(&'a [String]),
+    RankedLp(&'a [String]),
 }
 
 impl Preparation {
@@ -90,6 +98,14 @@ impl Background {
         }
     }
     async fn tick(&mut self, stop: &Arc<AtomicBool>) -> Result<Vec<String>> {
+        self.tick_with_notice(stop, |_, _| {}).await
+    }
+
+    async fn tick_with_notice(
+        &mut self,
+        stop: &Arc<AtomicBool>,
+        notice: impl FnMut(&mut Preparation, PreparedNotice<'_>) + Send,
+    ) -> Result<Vec<String>> {
         let now = Instant::now();
         if now < self.next_attempt {
             return Ok(Vec::new());
@@ -98,6 +114,7 @@ impl Background {
         if let Some(watch) = &self.watch {
             changes.merge(watch.take());
         }
+        changes.rescan |= changes.cache_created;
         self.clips_changed |= changes.clips;
         self.clip_ids.append(&mut changes.clip_ids);
         if self.clips_changed || self.clip_ids.len() > changes::CLIP_HINT_LIMIT {
@@ -133,15 +150,28 @@ impl Background {
             changes = Changes::all();
         }
         let result = match approved {
-            Ok(_) => prepare(&self.root, &self.cache, stop, &mut self.state, &changes).await,
+            Ok(_) => {
+                prepare_with_notice(
+                    &self.root,
+                    &self.cache,
+                    stop,
+                    &mut self.state,
+                    &changes,
+                    notice,
+                    || self.watch.as_ref().is_some_and(Watch::has_publication),
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
-        if result.is_err() {
+        if result.is_err() || result.as_ref().is_ok_and(|(_, paused)| *paused) {
             // Keep hints across writer contention/transient errors; never spin.
             self.retry.merge(changes);
-            self.next_attempt = Instant::now() + Duration::from_secs(5);
+            if result.is_err() {
+                self.next_attempt = Instant::now() + Duration::from_secs(5);
+            }
         }
-        result
+        result.map(|(replay, _)| replay)
     }
 }
 
@@ -151,6 +181,50 @@ impl Drop for Owner {
         self.0.store(true, Ordering::Release);
     }
 }
+
+fn publish_catalog(app: &tauri::AppHandle, logical_root: &Path, preparation: &mut Preparation) {
+    if !preparation.catalog_changed {
+        return;
+    }
+    let state = app.state::<crate::AppState>();
+    if logical_root != state.roots.output_directory() {
+        return;
+    }
+    // Keep the comparison out of the interval between a save's disk write and publication.
+    let Ok(_mutation) = state.library.mutation_permit() else {
+        return;
+    };
+    let Some((root, snapshot, _)) = state.library.selected_snapshot(logical_root) else {
+        return;
+    };
+    if preparation.approved.as_ref() == Some(&root)
+        && preparation
+            .games
+            .as_deref()
+            .is_some_and(|games| same_catalog(games, &snapshot.games))
+    {
+        preparation.catalog_changed = false;
+        preparation.announced_catalog_token = None;
+    } else if preparation.announced_catalog_token.as_ref() != Some(&snapshot.token)
+        && app.emit("library-catalog-changed", &snapshot.token).is_ok()
+    {
+        preparation.announced_catalog_token = Some(snapshot.token.clone());
+    }
+}
+
+fn same_catalog(previous: &[library::GameSummary], current: &[library::GameSummary]) -> bool {
+    previous.len() == current.len()
+        && previous.iter().zip(current).all(|(previous, current)| {
+            if previous == current {
+                return true;
+            }
+            let mut comparable = previous.clone();
+            comparable.keystone_id = current.keystone_id;
+            comparable.league_result = current.league_result;
+            &comparable == current
+        })
+}
+
 pub(crate) fn start(app: tauri::AppHandle) -> Owner {
     let stop = Arc::new(AtomicBool::new(false));
     let cancel = Arc::clone(&stop);
@@ -171,20 +245,36 @@ pub(crate) fn start(app: tauri::AppHandle) -> Owner {
                 background = Some(Background::new(root, cache));
             }
             if let Some(background) = &mut background {
-                let result = background.tick(&cancel).await;
+                let logical_root = background.root.clone();
+                let result = background
+                    .tick_with_notice(&cancel, |preparation, notice| {
+                        if logical_root != app.state::<crate::AppState>().roots.output_directory() {
+                            return;
+                        }
+                        match notice {
+                            PreparedNotice::Catalog => {
+                                publish_catalog(&app, &logical_root, preparation)
+                            }
+                            PreparedNotice::Facts(media) => {
+                                let _ = app.emit("league-recording-facts-prepared", media);
+                            }
+                            PreparedNotice::RankedLp(media) => {
+                                let _ = app.emit("league-ranked-lp-prepared", media);
+                            }
+                        }
+                    })
+                    .await;
                 let state = app.state::<crate::AppState>();
                 if background.root != state.roots.output_directory() {
                     continue;
                 }
-                if (background.state.catalog_changed
-                    || background.clips_changed
-                    || !background.clip_ids.is_empty())
+                publish_catalog(&app, &logical_root, &mut background.state);
+                if (background.clips_changed || !background.clip_ids.is_empty())
                     && let Some((root, snapshot, headers)) =
                         state.library.selected_snapshot(&background.root)
                 {
-                    let games_changed = std::mem::take(&mut background.state.catalog_changed)
-                        && (background.state.approved.as_ref() != Some(&root)
-                            || background.state.games.as_ref() != Some(&snapshot.games));
+                    let games_changed =
+                        background.state.announced_catalog_token.as_ref() == Some(&snapshot.token);
                     let full = std::mem::take(&mut background.clips_changed);
                     let clip_ids = std::mem::take(&mut background.clip_ids);
                     let clips_changed = if (full || !clip_ids.is_empty()) && !games_changed {
@@ -203,7 +293,7 @@ pub(crate) fn start(app: tauri::AppHandle) -> Owner {
                     } else {
                         false
                     };
-                    if games_changed || clips_changed {
+                    if clips_changed {
                         let _ = app.emit("library-catalog-changed", &snapshot.token);
                     }
                 }
@@ -254,6 +344,7 @@ async fn prepare_ranked_lp(
     Ok(state.observe_ranked_lp(projections, true, false))
 }
 
+#[cfg(test)]
 async fn prepare(
     root: &Path,
     cache: &Path,
@@ -261,8 +352,36 @@ async fn prepare(
     state: &mut Preparation,
     changes: &Changes,
 ) -> Result<Vec<String>> {
+    let mut ranked_lp = Vec::new();
+    let (mut replay, _) = prepare_with_notice(
+        root,
+        cache,
+        stop,
+        state,
+        changes,
+        |_, notice| {
+            if let PreparedNotice::RankedLp(changed) = notice {
+                ranked_lp.extend_from_slice(changed);
+            }
+        },
+        || false,
+    )
+    .await?;
+    replay.extend(ranked_lp);
+    Ok(replay)
+}
+
+async fn prepare_with_notice(
+    root: &Path,
+    cache: &Path,
+    stop: &Arc<AtomicBool>,
+    state: &mut Preparation,
+    changes: &Changes,
+    mut notice: impl FnMut(&mut Preparation, PreparedNotice<'_>) + Send,
+    publication_pending: impl Fn() -> bool + Send,
+) -> Result<(Vec<String>, bool)> {
     if changes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let targets = changes
         .bundles
@@ -277,7 +396,11 @@ async fn prepare(
         .map(|(bundle, _)| bundle.clone())
         .collect::<Vec<_>>();
     if !changes.rescan && targets.is_empty() {
-        return prepare_ranked_lp(root, cache, stop, state, changes).await;
+        let ranked_lp = prepare_ranked_lp(root, cache, stop, state, changes).await?;
+        if !ranked_lp.is_empty() {
+            notice(state, PreparedNotice::RankedLp(&ranked_lp));
+        }
+        return Ok((Vec::new(), false));
     }
     let path = root.to_owned();
     let cancelled = Arc::clone(stop);
@@ -285,9 +408,27 @@ async fn prepare(
     let previous_root = state.approved.clone();
     let full = changes.rescan || cached.is_none();
     let refresh = targets.clone();
+    let previous_stamps = state
+        .approved
+        .as_ref()
+        .filter(|_| !full && changes.ranked_lp.is_empty())
+        .map(|approved| {
+            refresh
+                .iter()
+                .filter_map(|bundle| {
+                    let directory = approved.path().join("games").join(bundle);
+                    state
+                        .completed
+                        .get(&directory)
+                        .map(|(stamp, _)| (bundle.clone(), stamp.clone()))
+                })
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
     let discovery = tokio::task::spawn_blocking(move || {
         let approved = ApprovedRoot::new(&path)?;
         let full = full || previous_root.as_ref() != Some(&approved);
+        let mut saved_only = !full && !refresh.is_empty() && previous_stamps.len() == refresh.len();
         ensure!(!cancelled.load(Ordering::Acquire), "preparation stopped");
         let games = if full {
             // Preparation does not need clip inventory, storage usage, or media probes.
@@ -300,9 +441,26 @@ async fn prepare(
             let mut affected = false;
             for bundle in refresh {
                 ensure!(!cancelled.load(Ordering::Acquire), "preparation stopped");
+                let published = library::published_game(approved.path(), &bundle);
+                if saved_only {
+                    saved_only = published
+                        .as_ref()
+                        .zip(games.iter().find(|game| game.timestamp == bundle))
+                        .is_some_and(|(next, previous)| {
+                            if next.saved == previous.saved {
+                                return false;
+                            }
+                            let mut old = previous.clone();
+                            old.saved = next.saved;
+                            old == *next
+                                && league_index::source_stamp(
+                                    &approved.path().join("games").join(&bundle),
+                                )
+                                .is_ok_and(|stamp| stamp == previous_stamps[&bundle])
+                        });
+                }
                 let previous_count = games.len();
                 games.retain(|game| game.timestamp != bundle);
-                let published = library::published_game(approved.path(), &bundle);
                 affected |= games.len() != previous_count || published.is_some();
                 games.extend(published);
             }
@@ -312,13 +470,23 @@ async fn prepare(
             games.sort_by(library::compare_games);
             games
         };
-        Ok::<_, anyhow::Error>(Some((approved, games, path, full)))
+        Ok::<_, anyhow::Error>(Some((approved, games, path, full, saved_only)))
     })
     .await??;
-    let Some((approved, games, logical_root, full)) = discovery else {
+    let Some((approved, games, logical_root, full, saved_only)) = discovery else {
         // A directory can exist long before either final file is published.
-        return prepare_ranked_lp(root, cache, stop, state, changes).await;
+        let ranked_lp = prepare_ranked_lp(root, cache, stop, state, changes).await?;
+        if !ranked_lp.is_empty() {
+            notice(state, PreparedNotice::RankedLp(&ranked_lp));
+        }
+        return Ok((Vec::new(), false));
     };
+    if saved_only {
+        state.games = Some(games);
+        state.catalog_changed = true;
+        notice(state, PreparedNotice::Catalog);
+        return Ok((Vec::new(), false));
+    }
     // Share the UI's approved identity for cache ownership and source reads.
     // Keep the configured path separately so alias retargeting still invalidates work.
     let library_root = approved.path().to_owned();
@@ -353,17 +521,20 @@ async fn prepare(
                 .filter(|game| full || targets.contains(&game.timestamp))
             {
                 let directory = root.as_path().join("games").join(&game.timestamp);
-                let stamp = match league_index::source_stamp(&directory) {
-                    Ok(stamp) => stamp,
+                let (stamp, facts) = match league_index::preparation_stamps(&directory) {
+                    Ok(stamps) => stamps,
                     Err(error) => {
                         eprintln!("Chronobreak source preparation deferred: {error}");
                         continue;
                     }
                 };
-                if completed.get(&directory) != Some(&stamp)
+                let previously_prepared = completed
+                    .get(&directory)
+                    .is_some_and(|(source, _)| source == &stamp);
+                if !previously_prepared
                     || !index.preparation_is_current(game, &stamp).unwrap_or(false)
                 {
-                    pending.push((game.clone(), directory, stamp));
+                    pending.push((game.clone(), directory, stamp, facts, previously_prepared));
                 }
             }
             Ok::<_, anyhow::Error>((pending, projected))
@@ -375,6 +546,7 @@ async fn prepare(
     let same_root = state.approved.as_ref() == Some(&approved);
     if !same_root {
         state.completed.clear();
+        state.facts.clear();
         state.ranked_lp.clear();
     } else {
         let bundles: HashSet<_> = games
@@ -386,23 +558,32 @@ async fn prepare(
                 .file_name()
                 .is_some_and(|name| bundles.contains(name))
         });
+        state.facts.retain(|directory, _| {
+            directory
+                .file_name()
+                .is_some_and(|name| bundles.contains(name))
+        });
         state
             .ranked_lp
             .retain(|bundle, _| bundles.contains(std::ffi::OsStr::new(bundle)));
     }
-    state.catalog_changed |=
-        state.approved.as_ref() != Some(&approved) || state.games.as_ref() != Some(&*games);
+    state.catalog_changed |= !same_root
+        || !state
+            .games
+            .as_deref()
+            .is_some_and(|previous| same_catalog(previous, &games));
     state.approved = Some(approved.clone());
     state.games = Some(Arc::unwrap_or_clone(games));
     // Make the entire catalog's inexpensive card facts available before a
     // single recording's journal/overlay can occupy the worker for seconds.
-    for (game, _, _) in &current {
+    let mut changed_facts = Vec::new();
+    for (game, directory, stamp, facts, _) in &current {
         let root = approved.clone();
         let logical_root = logical_root.clone();
         let cache = cache.to_owned();
-        let game = game.clone();
+        let checked_game = game.clone();
         let cancelled = Arc::clone(stop);
-        tokio::task::spawn_blocking(move || {
+        let checked_stamp = tokio::task::spawn_blocking(move || {
             let check = || {
                 ensure!(!cancelled.load(Ordering::Acquire), "preparation stopped");
                 ensure!(
@@ -413,25 +594,46 @@ async fn prepare(
             };
             check()?;
             let mut index = Index::open(&cache, root.path())?;
-            if let Err(error) = index.history_recording(root.path(), &game, false, &check) {
-                check()?;
-                eprintln!("Chronobreak card facts unavailable: {error}");
+            match index.history_recording(root.path(), &checked_game, false, &check) {
+                Ok(source) => Ok(Some(source.stamp)),
+                Err(error) => {
+                    check()?;
+                    eprintln!("Chronobreak card facts unavailable: {error}");
+                    Ok::<_, anyhow::Error>(None)
+                }
             }
-            Ok::<_, anyhow::Error>(())
         })
         .await??;
+        if checked_stamp.as_ref() == Some(stamp) {
+            let previous = state.facts.insert(directory.clone(), *facts);
+            if previous.is_some_and(|previous| previous != *facts)
+                && let Some(media) = &game.media_id
+            {
+                changed_facts.push(media.as_str().to_owned());
+            }
+        }
         tokio::task::yield_now().await;
     }
-    for (game, directory, stamp) in current {
+    let ranked_lp = state.observe_ranked_lp(projected_lp, same_root, full);
+    notice(state, PreparedNotice::Catalog);
+    if !changed_facts.is_empty() {
+        notice(state, PreparedNotice::Facts(&changed_facts));
+    }
+    if !ranked_lp.is_empty() {
+        notice(state, PreparedNotice::RankedLp(&ranked_lp));
+    }
+    for (game, directory, stamp, _, restoring) in current {
         if stop.load(Ordering::Acquire) {
             break;
         }
         loop {
+            if publication_pending() {
+                return Ok((changed, true));
+            }
             let root = approved.clone();
             let library_root = library_root.clone();
             let logical_root = logical_root.clone();
             let cache = cache.to_owned();
-            let media_id = game.media_id.clone();
             let game = game.clone();
             let cancelled = Arc::clone(stop);
             let result = tokio::task::spawn_blocking(move || {
@@ -445,26 +647,38 @@ async fn prepare(
                 };
                 check()?;
                 let mut index = Index::open(&cache, library_root.as_path())?;
+                let media = game
+                    .media_id
+                    .as_ref()
+                    .context("recording media unavailable")?;
                 match index.prepare_recording(library_root.as_path(), &game, &check) {
-                    Ok(ready) => Ok(ready),
+                    Ok(false) => return Ok(None),
+                    Ok(true) => {}
                     Err(error) => {
                         check()?;
                         index.preparation_failed(library_root.as_path(), &game)?;
                         eprintln!("Chronobreak optional recording data unavailable: {error}");
-                        Ok(true)
                     }
                 }
+                index.progress(media, 0).map(Some)
             })
             .await?;
             match result {
-                Ok(true) => {
-                    state.completed.insert(directory.clone(), stamp.clone());
-                    if let Some(media) = &media_id {
-                        changed.push(media.as_str().to_owned());
+                Ok(Some(progress)) => {
+                    if restoring
+                        || state
+                            .completed
+                            .get(&directory)
+                            .is_none_or(|(_, previous)| previous != &progress)
+                    {
+                        changed.push(progress.media_id.as_str().to_owned());
                     }
+                    state
+                        .completed
+                        .insert(directory.clone(), (stamp.clone(), progress));
                     break;
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     return Err(error);
                 }
@@ -477,8 +691,7 @@ async fn prepare(
             tokio::task::yield_now().await;
         }
     }
-    changed.extend(state.observe_ranked_lp(projected_lp, same_root, full));
-    Ok(changed)
+    Ok((changed, false))
 }
 
 /// Called before Tauri startup, so the recorder can prepare data while the window is closed.
@@ -525,7 +738,180 @@ pub fn headless(args: &[std::ffi::OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::league_index::{OverlayQuery, ScopeQuery};
+    use crate::league_index::{HistoryQuery, OverlayQuery, ScopeQuery};
+    use chronobreak_replay_time::MediaId;
+
+    #[tokio::test]
+    async fn saved_only_notification_updates_catalog_comparison_without_opening_the_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = ApprovedRoot::new(directory.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        library::tests::write_matched_game(root.path(), "100", "2026-08-06T10:00:00Z", false);
+        let mut state = Preparation::default();
+        prepare(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &Changes::all(),
+        )
+        .await
+        .unwrap();
+        let old = state.games.as_ref().unwrap().clone();
+        let _writer = Index::open(cache.path(), root.path()).unwrap();
+        let owner = crate::library_mutation::LibraryMutation::acquire(root.path(), &root).unwrap();
+        library::save_game(&owner, "100", true).unwrap();
+        drop(owner);
+        let mut changes = Changes::default();
+        changes.bundles.insert("100".into(), true);
+        let mut catalog_notice = false;
+        let (replay, paused) = prepare_with_notice(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &changes,
+            |_, notice| {
+                catalog_notice |= matches!(notice, PreparedNotice::Catalog);
+            },
+            || false,
+        )
+        .await
+        .unwrap();
+        let new = state.games.as_ref().unwrap();
+        assert!(catalog_notice && replay.is_empty() && !paused);
+        assert!(new[0].saved && !same_catalog(&old, new));
+        let acknowledged =
+            library::build_library_snapshot(root.path(), "", "scan".into(), || Ok(())).unwrap();
+        assert!(same_catalog(&acknowledged.games, new));
+        assert_eq!(
+            league_index::catalog_key(&old).unwrap(),
+            acknowledged.catalog_key
+        );
+    }
+
+    #[tokio::test]
+    async fn card_notification_precedes_replay_and_survives_a_new_publication_hint() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = ApprovedRoot::new(directory.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut state = Preparation::default();
+        library::tests::write_matched_game(root.path(), "100", "2026-08-06T10:00:00Z", true);
+        prepare(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &Changes::all(),
+        )
+        .await
+        .unwrap();
+        assert!(std::mem::take(&mut state.catalog_changed));
+        let query = HistoryQuery {
+            limit: 1,
+            ..Default::default()
+        };
+        let original = Index::reader(cache.path(), root.path())
+            .unwrap()
+            .history(&query, 1)
+            .unwrap();
+        let existing_group = original.rows[0].game.match_group.clone();
+        assert!(original.next.is_none());
+        let new_media = MediaId::new_v4();
+        let split_media = MediaId::new_v4();
+        library::tests::write_matched_game_with_media(
+            root.path(),
+            "101",
+            "2026-08-05T10:00:00Z",
+            false,
+            &new_media,
+            "9007199254740994",
+        );
+        library::tests::write_matched_game_with_media(
+            root.path(),
+            "102",
+            "2026-08-07T10:00:00Z",
+            false,
+            &split_media,
+            "9007199254740993",
+        );
+        let mut hints = Changes::default();
+        hints
+            .bundles
+            .extend([("101".into(), true), ("102".into(), true)]);
+        let mut notified = false;
+        let (replay, paused) = prepare_with_notice(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &hints,
+            |state, notice| {
+                if !matches!(notice, PreparedNotice::Catalog) {
+                    return;
+                }
+                assert!(state.catalog_changed);
+                let snapshot =
+                    library::build_library_snapshot(root.path(), "", "scan".into(), || Ok(()))
+                        .unwrap();
+                let reader = Index::reader(cache.path(), root.path()).unwrap();
+                reader.require_catalog(&snapshot.catalog_key).unwrap();
+                let history = |query: &HistoryQuery| {
+                    reader
+                        .history_for_snapshot(query, snapshot.match_count, &snapshot)
+                        .unwrap()
+                };
+                assert_eq!(snapshot.match_count, 2);
+                assert_eq!(
+                    snapshot
+                        .games
+                        .iter()
+                        .filter(|game| game.match_group == existing_group)
+                        .count(),
+                    2
+                );
+                for game in &snapshot.games {
+                    let progress = reader.prepared_progress(root.path(), game).unwrap();
+                    assert!(progress.history_ready);
+                    let expected = if game.timestamp == "100" {
+                        "ready"
+                    } else {
+                        "pending"
+                    };
+                    assert_eq!(progress.status, expected);
+                }
+                let first = history(&query);
+                assert_eq!(first.rows[0].game.match_group, existing_group);
+                let second = history(&HistoryQuery {
+                    after: first.next,
+                    ..query.clone()
+                });
+                assert_eq!(second.rows[0].media_id, new_media);
+                assert!(second.next.is_none());
+                let favorites = history(&HistoryQuery {
+                    saved_only: Some(true),
+                    ..query.clone()
+                });
+                assert_eq!(favorites.rows.len(), 1);
+                assert_eq!(favorites.rows[0].game.match_group, existing_group);
+                assert!(favorites.next.is_none());
+                notified = true;
+            },
+            || true,
+        )
+        .await
+        .unwrap();
+        assert!(notified && paused && replay.is_empty());
+        assert_eq!(
+            prepare(root.path(), cache.path(), &stop, &mut state, &hints)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[tokio::test]
     async fn ranked_lp_hints_announce_headless_projection_once_per_value() {
@@ -968,11 +1354,13 @@ mod tests {
             "2026-08-05T10:00:00Z",
             false,
         );
-        let other = crate::library::tests::write_matched_game(
+        let other = crate::library::tests::write_matched_game_with_media(
             root.path(),
             "101",
             "2026-08-06T10:00:00Z",
             false,
+            &MediaId::new_v4(),
+            "9007199254740994",
         );
         let mut state = Preparation::default();
         prepare(
@@ -1005,21 +1393,35 @@ mod tests {
         .unwrap();
         let mut changes = Changes::default();
         changes.bundles.insert("100".into(), false);
-        assert_eq!(
-            prepare(root.path(), cache.path(), &stop, &mut state, &changes)
-                .await
-                .unwrap(),
-            vec![media.as_str()]
-        );
+        let mut facts_notices = Vec::new();
+        let (replay_notices, _) = prepare_with_notice(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &changes,
+            |_, notice| {
+                if let PreparedNotice::Facts(changed) = notice {
+                    facts_notices.extend_from_slice(changed);
+                }
+            },
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(facts_notices, [media.as_str()]);
+        assert!(replay_notices.is_empty());
         assert_eq!(state.completed[&other], original);
         assert_eq!(state.games.as_ref().unwrap().len(), 2);
         assert!(!state.catalog_changed);
         // A new publication must not invalidate unchanged recordings' search readiness.
-        crate::library::tests::write_matched_game(
+        crate::library::tests::write_matched_game_with_media(
             root.path(),
             "102",
             "2026-08-07T10:00:00Z",
             false,
+            &MediaId::new_v4(),
+            "9007199254740995",
         );
         changes.bundles.clear();
         changes.bundles.insert("102".into(), true);

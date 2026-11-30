@@ -7,11 +7,12 @@ import { indexCatalog, indexRecording, queryHistory, resetLeagueIndex, type Hist
 import { tagChoices, reconcileClips } from "./managedClips";
 import { pentakill } from "./tagFixtures";
 import { onLibraryCatalogChanged, onPreparedData } from "./preparedData";
-import type { GameSummary, LibrarySnapshot } from "./types";
+import type { GameSummary, LibrarySnapshot, SavedRecording } from "./types";
 
 const harness = vi.hoisted(() => ({ root: "A", destination: "B", managed: false }));
 vi.mock("./benchmark", async original => ({ ...await original<typeof import("./benchmark")>(), initializeReplayBenchmark: async () => null }));
-vi.mock("./preparedData", () => ({ onLibraryCatalogChanged: vi.fn(() => () => {}), onPreparedData: vi.fn(() => () => {}) }));
+vi.mock("./preparedData", () => ({ onLibraryCatalogChanged: vi.fn(() => () => {}), onPreparedData: vi.fn(() => () => {}),
+  onRankedLpPrepared: vi.fn(() => () => {}), onRecordingFactsPrepared: vi.fn(() => () => {}) }));
 vi.mock("./managedClips", async original => ({ ...await original<typeof import("./managedClips")>(),
   usesManagedClips: () => harness.managed, reconcileClips: vi.fn(async () => true),
   tagChoices: vi.fn(async () => [pentakill]),
@@ -51,6 +52,7 @@ const game: GameSummary = { media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3311" as 
   keystone_id: null, saved: false, incomplete: false, video_size_bytes: 1, video_available: true, league_result: null, match_group: "a".repeat(64) };
 const snapshot = (token: string, saved = false): LibrarySnapshot => ({ token,
   games: [{ ...game, saved }], clips: [], usage: { games_bytes: 1, clips_bytes: 0, game_count: 1, clip_count: 0 } });
+const receipt = (saved = true): SavedRecording => ({ snapshot_token: "a", game_timestamp: game.timestamp, media_id: game.media_id!, saved });
 const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (error: Error) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 let dispose: (() => void) | undefined;
@@ -58,27 +60,26 @@ beforeEach(() => { vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce(s
 afterEach(() => { dispose?.(); document.body.replaceChildren(); localStorage.clear(); vi.clearAllMocks(); harness.root = "A"; harness.managed = false; });
 const mount = async () => {
   const host = document.createElement("div"); document.body.append(host); dispose = render(() => <App />, host);
-  await vi.waitFor(() => expect(host.querySelector('[aria-label="Save Ahri recording"]')).not.toBeNull());
+  await vi.waitFor(() => expect(host.querySelector('[aria-label$="save Ahri recording" i]')).not.toBeNull());
   return { host, star: () => host.querySelector<HTMLButtonElement>('[aria-label$="save Ahri recording" i]')!,
     click: (id: string) => host.querySelector<HTMLButtonElement>('[data-testid="'+id+'"]')!.click() };
 };
-it.each([false, true])("keeps an immediate Star through its save refresh and then uses canonical saved=%s", async canonical => {
-  const save = deferred<void>(); const scan = deferred<LibrarySnapshot>();
-  vi.mocked(setGameSaved).mockReturnValueOnce(save.promise); vi.mocked(refreshLibrary).mockReturnValueOnce(scan.promise);
-  const h = await mount(); h.star().click();
-  expect(h.star().getAttribute("data-saved")).toBe("true"); expect(h.star().getAttribute("aria-disabled")).toBe("true");
-  h.star().click(); expect(setGameSaved).toHaveBeenCalledTimes(1);
-  expect(setGameSaved).toHaveBeenCalledWith("1", true, "a");
-  save.resolve(); await vi.waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
-  expect(h.star().getAttribute("data-saved")).toBe("true"); expect(h.star().getAttribute("aria-disabled")).toBe("true");
-  scan.resolve(snapshot("b", canonical)); await vi.waitFor(() => expect(h.star().getAttribute("aria-disabled")).toBe("false"));
-  expect(h.star().getAttribute("data-saved")).toBe(String(canonical));
-});
-it("keeps the indexed match card and star mounted through saving and refreshing", async () => {
-  const save = deferred<void>();
-  const scan = deferred<LibrarySnapshot>();
+it.each([false, true])("keeps an immediate Star and acknowledges saved=%s under the current token", async saved => {
+  const save = deferred<SavedRecording>();
   vi.mocked(setGameSaved).mockReturnValueOnce(save.promise);
-  vi.mocked(refreshLibrary).mockReturnValueOnce(scan.promise);
+  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce(snapshot("a", !saved));
+  const h = await mount(); h.star().click();
+  expect(h.star().getAttribute("data-saved")).toBe(String(saved)); expect(h.star().getAttribute("aria-disabled")).toBe("true");
+  h.star().click(); expect(setGameSaved).toHaveBeenCalledTimes(1);
+  expect(setGameSaved).toHaveBeenCalledWith("1", saved, "a");
+  save.resolve(receipt(saved));
+  await vi.waitFor(() => expect(h.star().getAttribute("aria-disabled")).toBe("false"));
+  expect(h.star().getAttribute("data-saved")).toBe(String(saved));
+  expect(refreshLibrary).toHaveBeenCalledOnce();
+});
+it("keeps the indexed match card and focused star mounted through saving", async () => {
+  const save = deferred<SavedRecording>();
+  vi.mocked(setGameSaved).mockReturnValueOnce(save.promise);
   const h = await mount();
   await vi.waitFor(() => expect(queryHistory).toHaveBeenCalled());
   const article = h.host.querySelector("article");
@@ -98,18 +99,14 @@ it("keeps the indexed match card and star mounted through saving and refreshing"
   };
   star.click();
   expectSameCard();
-  save.resolve();
-  await vi.waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
-  expect(open.getAttribute("aria-disabled")).toBe("true");
-  expectSameCard();
-  scan.resolve(snapshot("b", true));
-  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("b", expect.anything()));
+  save.resolve(receipt());
+  await vi.waitFor(() => expect(star.getAttribute("aria-disabled")).toBe("false"));
+  expect(refreshLibrary).toHaveBeenCalledOnce();
   expectSameCard();
 });
 it("keeps populated History cards, filters and images through a favorite and replay round trips", async () => {
   harness.managed = true;
-  const scan = deferred<LibrarySnapshot>();
-  const save = deferred<void>();
+  const save = deferred<SavedRecording>();
   const historyPage = (saved: boolean): HistoryPage => ({
     rows: [{ media_id: game.media_id!, game: { ...game, saved }, index_status: "ready", clip_count: 1, stats: {
       source: "final_eog", kills: 6, deaths: 2, assists: 9, items: [3085],
@@ -123,11 +120,9 @@ it("keeps populated History cards, filters and images through a favorite and rep
     items: [{ game_timestamp: game.timestamp, media_id: game.media_id!, error: null,
       progress: { media_id: game.media_id!, status: "ready", history_ready: true, batches: 0, position: null, tail_bytes: 0 } }],
   });
-  vi.mocked(indexCatalog).mockImplementationOnce(readyCatalog).mockImplementationOnce(readyCatalog);
-  vi.mocked(queryHistory).mockResolvedValueOnce(historyPage(false))
-    .mockResolvedValueOnce(historyPage(true)).mockResolvedValueOnce(historyPage(true));
-  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce({ ...snapshot("a"), managed_clip_count: 1 })
-    .mockReturnValueOnce(scan.promise);
+  vi.mocked(indexCatalog).mockImplementationOnce(readyCatalog);
+  vi.mocked(queryHistory).mockResolvedValueOnce(historyPage(false)).mockResolvedValueOnce(historyPage(true));
+  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce({ ...snapshot("a"), managed_clip_count: 1 });
   vi.mocked(setGameSaved).mockReturnValueOnce(save.promise);
   const { host, star, click } = await mount();
   await vi.waitFor(() => expect(host.querySelector('img[src$="/item/3085"]')).not.toBeNull());
@@ -159,16 +154,13 @@ it("keeps populated History cards, filters and images through a favorite and rep
   try {
     favorite.click(); expectPopulated();
     expect(setGameSaved).toHaveBeenCalledExactlyOnceWith("1", true, "a");
-    save.resolve();
-    await vi.waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
-    expectPopulated();
-    scan.resolve({ ...snapshot("b", true), managed_clip_count: 1 });
-    await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledTimes(2));
-    await vi.waitFor(() => expect(reconcileClips).toHaveBeenCalledTimes(2));
+    save.resolve(receipt());
+    await vi.waitFor(() => expect(favorite.getAttribute("aria-disabled")).toBe("false"));
+    expect(queryHistory).toHaveBeenCalledOnce();
     expectPopulated();
     favorites.click();
-    await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledTimes(3));
-    expect(queryHistory).toHaveBeenLastCalledWith("b", expect.objectContaining({ saved_only: true }));
+    await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledTimes(2));
+    expect(queryHistory).toHaveBeenLastCalledWith("a", expect.objectContaining({ saved_only: true }));
     expectPopulated();
 
     for (let round = 0; round < 2; round++) {
@@ -182,11 +174,11 @@ it("keeps populated History cards, filters and images through a favorite and rep
       expectPopulated();
     }
     await new Promise(resolve => setTimeout(resolve, 60));
-    expect(refreshLibrary).toHaveBeenCalledTimes(2);
-    expect(indexCatalog).toHaveBeenCalledTimes(2);
-    expect(reconcileClips).toHaveBeenCalledTimes(2);
+    expect(refreshLibrary).toHaveBeenCalledOnce();
+    expect(indexCatalog).toHaveBeenCalledOnce();
+    expect(reconcileClips).toHaveBeenCalledOnce();
     expect(indexRecording).not.toHaveBeenCalled();
-    expect(queryHistory).toHaveBeenCalledTimes(3);
+    expect(queryHistory).toHaveBeenCalledTimes(2);
     const tracked = [article, favorite, ...images, ...stats];
     expect(mutations.flatMap(record => Array.from(record.removedNodes))
       .some(removed => tracked.some(node => removed.contains(node)))).toBe(false);
@@ -206,12 +198,10 @@ it("queries detected match tags while clip indexing is still pending", async () 
         duration_seconds: null, evidence: null, final_evidence: null, game_tick: null },
     }], next: null, indexed_recordings: 1, catalog_recordings: 1, unknown_recordings: 0,
   };
-  vi.mocked(queryHistory).mockResolvedValueOnce(readyPage).mockResolvedValueOnce(readyPage)
-    .mockResolvedValueOnce(readyPage).mockResolvedValueOnce(readyPage);
-  vi.mocked(reconcileClips).mockResolvedValueOnce(true).mockReturnValueOnce(clipReady.promise);
-  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce({ ...snapshot("a"), managed_clip_count: 1 })
-    .mockResolvedValueOnce({ ...snapshot("b", true), managed_clip_count: 1 });
-  vi.mocked(setGameSaved).mockResolvedValueOnce(undefined);
+  vi.mocked(queryHistory).mockResolvedValueOnce(readyPage).mockResolvedValueOnce(readyPage);
+  vi.mocked(reconcileClips).mockReturnValueOnce(clipReady.promise);
+  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce({ ...snapshot("a"), managed_clip_count: 1 });
+  vi.mocked(setGameSaved).mockResolvedValueOnce(receipt());
   const { host, star } = await mount();
   await vi.waitFor(() => expect(reconcileClips).toHaveBeenCalledOnce());
   [...host.querySelectorAll("button")].find(button => button.textContent === "Tags")!.click();
@@ -222,12 +212,13 @@ it("queries detected match tags while clip indexing is still pending", async () 
   event()!.click();
   await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledTimes(2));
   star().click();
-  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("b", expect.objectContaining({ tags: [pentakill.id] })));
+  await vi.waitFor(() => expect(star().getAttribute("aria-disabled")).toBe("false"));
   expect(host.querySelector("article")).not.toBeNull();
   clipReady.resolve(true);
   await vi.waitFor(() => expect(host.querySelector("article")).not.toBeNull());
-  expect(queryHistory).toHaveBeenCalledTimes(3);
-  expect(queryHistory).toHaveBeenLastCalledWith("b", expect.objectContaining({ tags: [pentakill.id] }));
+  expect(reconcileClips).toHaveBeenCalledOnce();
+  expect(queryHistory).toHaveBeenCalledTimes(2);
+  expect(queryHistory).toHaveBeenLastCalledWith("a", expect.objectContaining({ tags: [pentakill.id] }));
 });
 it("refreshes only the affected data when library notifications arrive during replay", async () => {
   const { host, click } = await mount();
@@ -253,23 +244,145 @@ it("refreshes only the affected data when library notifications arrive during re
   expect(refreshLibrary).toHaveBeenCalledTimes(2);
   expect(host.querySelector("article")).toBeNull();
 });
+it("admits a new card and split on a settled page while replay preparation remains pending", async () => {
+  vi.mocked(loadDdragonStatus).mockResolvedValueOnce({ state: "ready", version: "16.22.1",
+    asset_base_url: "http://assets.test", item_count: 1, champion_count: 2, cache_directory: "", error: null });
+  const { host } = await mount();
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledOnce());
+  const oldCard = host.querySelector("article")!;
+  const open = oldCard.querySelector<HTMLButtonElement>('[aria-label^="Open Ahri recording"]')!;
+  const artwork = oldCard.querySelector("img")!;
+  expect(artwork).not.toBeNull();
+  open.focus();
+  expect(document.activeElement).toBe(open);
+  const initial: HistoryPage = await vi.mocked(queryHistory).mock.results[0].value;
+  const fresh: GameSummary = { ...game, timestamp: "2", champion: "Lux", match_group: "b".repeat(64),
+    media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3322" as GameSummary["media_id"] };
+  const split: GameSummary = { ...game, timestamp: "3", media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3333" as GameSummary["media_id"] };
+  const pending = { media_id: fresh.media_id!, status: "pending", batches: 0, position: null, tail_bytes: 0, history_ready: true };
+  const replay = deferred<typeof pending>();
+  vi.mocked(refreshLibrary).mockResolvedValueOnce({ ...snapshot("b"), games: [game, split, fresh] });
+  vi.mocked(indexCatalog).mockResolvedValueOnce({ snapshot_token: "b", items: [
+    { game_timestamp: fresh.timestamp, media_id: fresh.media_id!, progress: pending, error: null },
+  ], next: null, catalog_recordings: 3 });
+  vi.mocked(indexRecording).mockReturnValueOnce(replay.promise);
+  vi.mocked(queryHistory).mockResolvedValueOnce({ ...initial, indexed_recordings: 3, catalog_recordings: 3,
+    rows: [{ ...initial.rows[0], media_id: fresh.media_id!, game: fresh, index_status: "pending",
+      stats: { ...initial.rows[0].stats, source: "final_eog", creep_score: 136 } }, ...initial.rows] });
+  const notify = vi.mocked(onLibraryCatalogChanged).mock.calls[0][0];
+  notify("a");
+  notify("a");
+  await vi.waitFor(() => {
+    const lux = host.querySelector('[aria-label^="Open Lux recording"]')?.closest("article");
+    expect(lux?.querySelector('[aria-label="Final creep score"]')?.textContent).toContain("136");
+    expect(lux?.hasAttribute("data-preparing")).toBe(false);
+  });
+  expect(host.querySelector('[aria-label^="Choose a recording for Ahri"]')).toBe(open);
+  expect(open.closest("article")).toBe(oldCard);
+  expect(oldCard.querySelector("img")).toBe(artwork);
+  expect(document.activeElement).toBe(open);
+  expect(host.querySelectorAll("article")).toHaveLength(2);
+  open.click();
+  const parts = host.querySelector('[aria-label="Match recordings"]')!;
+  expect(parts.querySelectorAll("li")).toHaveLength(2);
+  expect([...parts.querySelectorAll("button")].filter(button => button.textContent === "Play" && !button.disabled)).toHaveLength(2);
+  expect(refreshLibrary).toHaveBeenCalledTimes(2);
+  notify("a");
+  expect(refreshLibrary).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(indexRecording).toHaveBeenCalledExactlyOnceWith("b", fresh.timestamp));
+  replay.resolve({ ...pending, status: "ready" });
+});
+it("keeps the current Favorites page and cursor when a new part is excluded", async () => {
+  const selected = { ...game, saved: true };
+  const newer: GameSummary = { ...selected, timestamp: "2", champion: "Jinx", match_group: "b".repeat(64),
+    recorded_at: "2026-09-24T00:00:00Z", media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3322" as GameSummary["media_id"] };
+  const excluded: GameSummary = { ...game, timestamp: "3", champion: "Lux", match_group: "c".repeat(64),
+    media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3333" as GameSummary["media_id"] };
+  vi.mocked(refreshLibrary).mockReset().mockResolvedValueOnce({ ...snapshot("a", true), games: [newer, selected] })
+    .mockResolvedValueOnce({ ...snapshot("b", true), games: [newer, excluded, selected] });
+  const { host } = await mount();
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledOnce());
+  const initial: HistoryPage = await vi.mocked(queryHistory).mock.results[0].value;
+  const cursor = { recorded_at: newer.recorded_at, media_id: newer.media_id! };
+  const page = { ...initial, rows: [{ ...initial.rows[0], game: selected }], catalog_recordings: 2 };
+  vi.mocked(queryHistory).mockResolvedValueOnce({ ...page, next: cursor,
+    rows: [{ ...page.rows[0], media_id: newer.media_id!, game: newer }] }).mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, catalog_recordings: 3 });
+  host.querySelector<HTMLButtonElement>('[aria-label="Favorites only"]')!.click();
+  const button = (label: string) => [...host.querySelectorAll("button")].find(item => item.textContent === label);
+  await vi.waitFor(() => expect(button("Next 50 matches")?.disabled).toBe(false));
+  button("Next 50 matches")!.click();
+  await vi.waitFor(() => expect(button("First page")?.disabled).toBe(false));
+  const card = host.querySelector("article");
+  const notify = vi.mocked(onLibraryCatalogChanged).mock.calls[0][0];
+  notify("a");
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("b", expect.objectContaining({ after: cursor, saved_only: true })));
+  await vi.waitFor(() => expect(button("First page")?.disabled).toBe(false));
+  expect(host.querySelectorAll("article")).toHaveLength(1);
+  expect(host.querySelector("article")).toBe(card);
+  expect(host.querySelector('[aria-label^="Open Lux recording"]')).toBeNull();
+});
+it("discards a publication query and notification from a previous library", async () => {
+  const pending = deferred<HistoryPage>();
+  const published: GameSummary = { ...game, timestamp: "2", champion: "Lux", match_group: "b".repeat(64),
+    media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3322" as GameSummary["media_id"] };
+  const replacement: GameSummary = { ...game, timestamp: "3", champion: "Sona", match_group: "c".repeat(64),
+    media_id: "9c82b929-7c85-4c27-a6d0-4f4e1d8e3333" as GameSummary["media_id"] };
+  vi.mocked(refreshLibrary).mockResolvedValueOnce({ ...snapshot("b"), games: [published, game] })
+    .mockResolvedValueOnce({ ...snapshot("c"), games: [replacement] });
+  const { host, click } = await mount();
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledOnce());
+  const initial: HistoryPage = await vi.mocked(queryHistory).mock.results[0].value;
+  const pageFor = (part: GameSummary) => ({ ...initial, rows: [{ ...initial.rows[0], media_id: part.media_id!, game: part }] });
+  vi.mocked(queryHistory).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(pageFor(replacement));
+  const notify = vi.mocked(onLibraryCatalogChanged).mock.calls[0][0];
+  notify("a");
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("b", expect.anything()));
+  click("settings");
+  click("root");
+  await vi.waitFor(() => expect(host.textContent).toContain("Settings saved."));
+  click("back");
+  pending.resolve(pageFor(published));
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("c", expect.anything()));
+  await vi.waitFor(() => expect(host.querySelector('[aria-label^="Open Sona recording"]')).not.toBeNull());
+  notify("b");
+  await Promise.resolve();
+  expect(refreshLibrary).toHaveBeenCalledTimes(3);
+  expect(host.querySelectorAll("article")).toHaveLength(1);
+  expect(host.querySelector('[aria-label^="Open Lux recording"]')).toBeNull();
+});
+it("reconciles a notification for a new snapshot that arrives before its scan reply", async () => {
+  const scan = deferred<LibrarySnapshot>();
+  vi.mocked(refreshLibrary).mockReturnValueOnce(scan.promise).mockResolvedValueOnce(snapshot("c"));
+  await mount();
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenCalledOnce());
+  const notify = vi.mocked(onLibraryCatalogChanged).mock.calls[0][0];
+  notify("a");
+  await vi.waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
+  notify("b");
+  expect(refreshLibrary).toHaveBeenCalledTimes(2);
+  scan.resolve(snapshot("b"));
+  await vi.waitFor(() => expect(queryHistory).toHaveBeenLastCalledWith("c", expect.anything()));
+  expect(refreshLibrary).toHaveBeenCalledTimes(3);
+});
 it("rolls back a failed save while retaining cards through the compulsory refresh", async () => {
-  const save = deferred<void>(); const scan = deferred<LibrarySnapshot>();
+  const save = deferred<SavedRecording>(); const scan = deferred<LibrarySnapshot>();
   vi.mocked(setGameSaved).mockReturnValueOnce(save.promise); vi.mocked(refreshLibrary).mockReturnValueOnce(scan.promise);
   const h = await mount(); h.star().click(); save.reject(new Error("fixture save failure"));
   await vi.waitFor(() => expect(h.host.textContent).toContain("fixture save failure"));
   expect(h.star().getAttribute("data-saved")).toBe("false"); expect(refreshLibrary).toHaveBeenCalledTimes(2);
   scan.resolve(snapshot("b")); await vi.waitFor(() => expect(h.star().getAttribute("aria-disabled")).toBe("false"));
 });
-it("suppresses stale save notices and stars after navigation while still reconciling the filesystem", async () => {
-  const save = deferred<void>(); const scan = deferred<LibrarySnapshot>();
-  vi.mocked(setGameSaved).mockReturnValueOnce(save.promise); vi.mocked(refreshLibrary).mockReturnValue(scan.promise);
+it("reconciles a save after navigation without showing a stale notice or fetching a snapshot", async () => {
+  const save = deferred<SavedRecording>();
+  vi.mocked(setGameSaved).mockReturnValueOnce(save.promise);
   const h = await mount(); h.star().click(); h.click("settings");
-  save.resolve(); await vi.waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
-  expect(h.host.textContent).not.toContain("Recording saved.");
-  scan.resolve(snapshot("b", false)); await Promise.resolve(); h.click("back");
+  save.resolve(receipt());
+  await save.promise; await Promise.resolve(); h.click("back");
   await vi.waitFor(() => expect(h.star()?.getAttribute("aria-disabled")).toBe("false"));
-  expect(h.star().getAttribute("data-saved")).toBe("false"); expect(h.host.textContent).not.toContain("Recording saved.");
+  expect(h.star().getAttribute("data-saved")).toBe("true");
+  expect(h.host.textContent).not.toContain("Recording saved.");
+  expect(refreshLibrary).toHaveBeenCalledOnce();
 });
 it("rebuilds searchable data through the admitted settings mutation and refreshes its snapshot", async () => {
   const reset = deferred<{ catalog_recordings: number }>();

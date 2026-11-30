@@ -26,7 +26,8 @@ it("uses one development mock selection for snapshots, media, optional details a
 });
 it("ignores the development mock switch in production and retains tokenized native mutations/releases", async () => {
   vi.mocked(isTauri).mockReturnValue(true); vi.stubEnv("DEV", false); vi.stubEnv("VITE_UI_MOCKS", "1");
-  vi.mocked(invoke).mockResolvedValue(undefined);
+  vi.mocked(invoke).mockResolvedValueOnce({ snapshot_token: "native", game_timestamp: "1",
+    media_id: "9c82b929-7c85-4c27-a6d0-000000000001", saved: true });
   await setGameSaved("1", true, "native"); await releaseImportedMusicPreview("owned");
   expect(invoke).toHaveBeenCalledWith("save_game", { gameTimestamp: "1", saved: true, snapshotToken: "native" });
   expect(invoke).toHaveBeenCalledWith("release_imported_music_preview", { token: "owned" });

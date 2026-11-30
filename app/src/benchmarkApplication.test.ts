@@ -54,7 +54,7 @@ const setup = (scenario: Partial<BenchmarkScenario> = {}) => {
     library: { root: "A", request: 1, refreshing: false, actionable: true, error: null,
       snapshot: { token: "snapshot-1", games: [game, { ...game, timestamp: "2" }], clips: [],
         usage: { game_count: 2, clip_count: 0, games_bytes: 1, clips_bytes: 0 } },
-      selectedGame: null, activeClip: null, deletion: null, durations: {}, busy: null, mutationRefresh: null },
+      selectedGame: null, activeClip: null, deletion: null, durations: {}, busy: null },
   };
   const records: { kind: string; payload: Record<string, unknown>; meta?: BenchmarkEventMeta }[] = [];
   const trace: string[] = [];

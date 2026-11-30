@@ -931,6 +931,45 @@ async fn history_groups_recording_parts_before_filters_counts_and_pagination() {
     };
     assert!(index.history(&before_anchor, 2).unwrap().rows.is_empty());
 
+    let snapshot =
+        library::build_library_snapshot(root, "", "favorites".into(), || Ok(())).unwrap();
+    let favorites_query = HistoryQuery {
+        limit: 1,
+        saved_only: Some(true),
+        ..Default::default()
+    };
+    let only_split = index
+        .history_for_snapshot(&favorites_query, 2, &snapshot)
+        .unwrap();
+    assert_eq!(only_split.rows[0].media_id, middle);
+    assert!(only_split.next.is_none());
+    let approved = crate::playback_file::ApprovedRoot::new(root).unwrap();
+    let owner = crate::library_mutation::LibraryMutation::acquire(root, &approved).unwrap();
+    library::save_game(&owner, "103", true).unwrap();
+    drop(owner);
+    let updated = library::build_library_snapshot(root, "", "favorites".into(), || Ok(())).unwrap();
+    assert_eq!(updated.catalog_key, snapshot.catalog_key);
+    index.reconcile_snapshot(&snapshot).unwrap();
+    let first = index
+        .history_for_snapshot(&favorites_query, 2, &updated)
+        .unwrap();
+    let second = index
+        .history_for_snapshot(
+            &HistoryQuery {
+                after: first.next,
+                ..favorites_query
+            },
+            2,
+            &updated,
+        )
+        .unwrap();
+    let records = [
+        first.rows[0].media_id.clone(),
+        second.rows[0].media_id.clone(),
+    ];
+    assert!(records.contains(&middle) && records.contains(&other));
+    assert!(second.next.is_none());
+
     for query in [
         HistoryQuery {
             limit: 10,
@@ -1671,8 +1710,8 @@ fn favorite_metadata_rewrite_preserves_source_stamp() {
 }
 
 #[tokio::test]
-async fn favorite_refresh_keeps_prepared_card_facts_without_repreparing() {
-    use crate::library_coordinator::{LibraryCoordinator, Selection};
+async fn favorite_acknowledgement_keeps_prepared_card_facts_without_repreparing() {
+    use crate::library_coordinator::LibraryCoordinator;
     use crate::playback_server::MediaRoots;
     use std::sync::Arc;
 
@@ -1699,7 +1738,8 @@ async fn favorite_refresh_keeps_prepared_card_facts_without_repreparing() {
     .unwrap();
     let roots = Arc::new(MediaRoots::new(f.root.path().to_owned()).unwrap());
     let coordinator = LibraryCoordinator::new();
-    let mut snapshot = coordinator.refresh(&roots, "").await.unwrap();
+    let before = coordinator.refresh(&roots, "").await.unwrap();
+    let mut snapshot = Arc::new(before.clone());
     let (_, approved) = roots.output_pair();
     let root = approved.path();
     let mut index = Index::open(f.cache.path(), root).unwrap();
@@ -1749,43 +1789,45 @@ async fn favorite_refresh_keeps_prepared_card_facts_without_repreparing() {
     open_replay();
     for saved in [true, false] {
         let bundle = f.summary.timestamp.clone();
-        coordinator
-            .mutate(
-                &roots,
-                &snapshot.token,
-                Selection::Game(&f.summary.timestamp),
-                move |owner| library::save_game(owner, &bundle, saved),
-            )
+        let receipt = coordinator
+            .save_game(&roots, &before.token, bundle, saved)
             .await
             .unwrap();
+        assert_eq!(receipt.snapshot_token, before.token);
+        assert_eq!(receipt.media_id, f.source.media_id);
         assert!(
             index
                 .prepared_progress(root, &snapshot.games[0])
                 .unwrap()
                 .history_ready
         );
-        assert_eq!(
-            serde_json::to_value(&index.history(&query, 1).unwrap().rows[0]).unwrap(),
-            expected
-        );
-        snapshot = coordinator.refresh(&roots, "").await.unwrap();
-        index.reconcile(&snapshot.games, &snapshot.token).unwrap();
+        snapshot = coordinator
+            .selected_snapshot(&roots.output_directory())
+            .unwrap()
+            .1;
+        assert_eq!(snapshot.token, before.token);
+        assert_eq!(snapshot.catalog_key, before.catalog_key);
+        assert_eq!(snapshot.games[0].saved, saved);
+        // An older background owner can reconcile old saved flags without invalidating this page.
+        index.reconcile(&before.games, &before.token).unwrap();
 
         // The catalog and first query run before any preparation can repair the card.
         let reader = Index::reader(f.cache.path(), root).unwrap();
+        reader.require_catalog(&snapshot.catalog_key).unwrap();
         let progress = reader.prepared_progress(root, &snapshot.games[0]).unwrap();
         assert!(progress.history_ready);
         assert_eq!(progress.status, "ready");
         expected["game"]["saved"] = serde_json::json!(saved);
-        let page = reader.history(&query, 1).unwrap();
+        let page = reader.history_for_snapshot(&query, 1, &snapshot).unwrap();
         assert_eq!(serde_json::to_value(&page.rows[0]).unwrap(), expected);
         let favorites = reader
-            .history(
+            .history_for_snapshot(
                 &HistoryQuery {
                     saved_only: Some(true),
                     ..query.clone()
                 },
                 1,
+                &snapshot,
             )
             .unwrap();
         assert_eq!(favorites.rows.len(), usize::from(saved));

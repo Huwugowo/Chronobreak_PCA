@@ -6,6 +6,61 @@
   },
   "features": [
     {
+      "id": "QB-LIB-042",
+      "kind": "feature",
+      "stage": "ready",
+      "name": "Reconcile a saved recording without reloading Match History",
+      "description": "Publish a successful favorite as a checked part update without repeating unrelated library and clip work.",
+      "priority": "P2",
+      "area": "library-replay",
+      "status": "done",
+      "parent_id": "EPIC-LIBRARY",
+      "dependencies": ["QB-LIB-025", "QB-LIB-026", "QB-LIB-030"],
+      "execution": {
+        "workflow": "planned",
+        "plan": "docs/exec-plans/qb-lib-042-favorite-reconciliation.md",
+        "progress": "docs/execution/qb-lib-042.md"
+      },
+      "acceptance_criteria": [
+        "A successful save or unsave in an unchanged library updates the selected recording's saved state and relevant actions with zero additional scans, catalog checks, History queries or clip reconciliation. Existing card and artwork identity remains stable.",
+        "A group qualifies for Favorites while any part is saved. Read another History page only when a saved membership change requires new results or cursor repair. Reject results captured before the relevant membership change.",
+        "Preserve media and root validation, cross-process mutation exclusion, delete protection, safe handling of concurrent changes and rollback/reconciliation for uncertain outcomes."
+      ],
+      "verification": [
+        {"type": "automated", "description": "Exercise a successful guarded update and token reuse, stale media and root, concurrent delete/retention, grouped and paged Favorites, and zero unrelated requests in the App integration. Run applicable frontend and native baselines."}
+      ],
+      "evidence": [
+        "Successful save and unsave retain the accepted token without another scan, catalog check, ordinary History query or managed-clip reconciliation. App tests preserved card, image and focus identity and verified rollback and navigation.",
+        "Native disposable-library tests passed same-token save, live media identity and delete protection, cross-process save/delete/retention, cache-owner overlap and grouped Favorites pagination. Frontend tests passed last-page removal and stale Favorites read rejection."
+      ]
+    },
+    {
+      "id": "QB-LIB-041",
+      "kind": "feature",
+      "stage": "ready",
+      "name": "Show a newly published match when its card is ready",
+      "description": "Let an already-open Match History present a newly eligible match or recording part as soon as its checked card facts are available, independently of replay preparation.",
+      "priority": "P2",
+      "area": "library-replay",
+      "status": "done",
+      "parent_id": "EPIC-LIBRARY",
+      "dependencies": ["QB-LIB-027", "QB-LIB-030"],
+      "execution": {"workflow": "direct", "plan": null},
+      "acceptance_criteria": [
+        "With History settled on the current root and replay preparation held, an eligible new part appears in its matching group on the appropriate page once its card facts and local presentation are ready. Existing cards retain their artwork, focus and actions.",
+        "Published parts respect the current query, grouped pagination and snapshot authority. Duplicate notifications, removed parts and a change of library root cannot introduce a stale or duplicate card."
+      ],
+      "verification": [
+        {"type": "automated", "description": "Use a disposable library with a settled History page. Publish a second matched recording while holding replay preparation after card-fact commit. Observe the new card before releasing replay work and check stable existing cards. Repeat with a split part, an excluding filter and a changed root."}
+      ],
+      "evidence": [
+        "On 2026-11-30, a disposable native library exposed a new match and split in the accepted catalog with checked card facts while replay preparation was held. Grouped paging, Favorites exclusion, removal and root replacement passed.",
+        "Mounted History tests retained card and artwork nodes, focus, part actions and the current query cursor. They covered duplicate notices, a notice arriving before its scan reply and a stale page from the previous root.",
+        "The isolated feature commit passed 650 frontend and 234 native tests, with 13 opt-in native tests ignored. The native suite ran serially with process-scoped Windows PowerShell RemoteSigned for generated local scripts. TypeScript, production frontend build, Rust format, strict Clippy and canonical validation passed."
+      ],
+      "notes": "The 2026-11-25 application-side review identified a dependency in the desktop notification path after card facts commit. See docs/reviews/data-consumption-2026-11-25.md. QB-UI-006 separately owns preparing the visible card for its first paint."
+    },
+    {
       "id": "QB-DATA-007",
       "kind": "feature",
       "stage": "ready",
@@ -411,9 +466,10 @@
       "evidence": [
         "2026-11-25: Alternating production Windows WebView launches on two copied recordings, four cold/warm pairs per build, with the on-disk artwork cache seeded. Baseline versus bounded reveal medians from launch in ms: cold first visible 1446/1208 and complete 2076/1725; warm first visible 1007/1148 and complete 1197/1234. The prototype showed incomplete first paint on all four cold runs and two of four warm runs. It was removed after the comparison. Evidence: build/history-readiness-voJg7a/report.json.",
         "2026-11-25: A separate four-pair comparison of the baseline with the final production build measured cold first visible 1051/1078 ms and complete 1546/1557 ms, and warm first visible 989/1013 ms and complete 1157/1139 ms. The native stability fixture passed delayed data preparation, two favorite mutations and two replay round trips. Evidence: build/history-readiness-lj4WqY/report.json.",
-        "2026-11-25: Four additional alternating baseline/prototype pairs started with an empty artwork cache. Cold first visible was 1051/1187 ms and complete 1525/1559 ms. Warm first visible was 997/1089 ms and complete 1121/1122 ms. Prototype cold first paint was incomplete in all four runs. Evidence: build/history-readiness-jP7AZ8/report.json."
+        "2026-11-25: Four additional alternating baseline/prototype pairs started with an empty artwork cache. Cold first visible was 1051/1187 ms and complete 1525/1559 ms. Warm first visible was 997/1089 ms and complete 1121/1122 ms. Prototype cold first paint was incomplete in all four runs. Evidence: build/history-readiness-jP7AZ8/report.json.",
+        "2026-11-30: Archived patch rollover downloaded 28 icons already in the preceding cache. The current route reuses cached assets before network and keeps the active URLs stable within the window. Isolated warm-card browser trials reduced median visible incomplete frames from 9 to 0 with 170/169 ms median to complete presentation. Deliberately slow facts retained a playable partial card. See docs/reviews/data-consumption-2026-11-25.md."
       ],
-      "notes": "Application-side investigation remains open. First display stays immediate. A future attempt needs a way to prepare more of the card before display without gating a usable card on late optional input."
+      "notes": "The current candidate prepares near-viewport cards independently and retains a 400 ms fallback. The production cold/warm comparison remains open because both release arms exit during Windows profile initialization in the managed session."
     },
     {
       "kind": "feature",

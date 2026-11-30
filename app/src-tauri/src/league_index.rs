@@ -653,7 +653,7 @@ impl Index {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct ImportProgress {
     pub media_id: MediaId,
     pub status: String,
@@ -666,7 +666,7 @@ pub(crate) struct ImportProgress {
 pub(crate) struct RecordingSource {
     directory: PathBuf,
     timeline: chronobreak_replay_time::MediaTimelineV2,
-    stamp: String,
+    pub(crate) stamp: String,
 }
 fn sql_u64(value: u64) -> Result<i64> {
     value
@@ -718,6 +718,16 @@ fn bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub(crate) fn source_stamp(directory: &Path) -> Result<String> {
+    stamp_source(directory, None)
+}
+
+pub(crate) fn preparation_stamps(directory: &Path) -> Result<(String, [u8; 32])> {
+    let mut facts = Sha256::new();
+    let source = stamp_source(directory, Some(&mut facts))?;
+    Ok((source, facts.finalize().into()))
+}
+
+fn stamp_source(directory: &Path, mut facts: Option<&mut Sha256>) -> Result<String> {
     let mut hash = Sha256::new();
     // Small manifests/sidecars are cheap content fingerprints. The append-only
     // journal's size/change time avoids rereading unchanged history; explicit
@@ -735,22 +745,30 @@ pub(crate) fn source_stamp(directory: &Path) -> Result<String> {
             chronobreak_league_data::MAX_RESULT_BYTES,
         ),
     ] {
-        hash.update(file.as_bytes());
+        let mut update = |value: &[u8]| {
+            hash.update(value);
+            if file != manifest::FILE
+                && let Some(facts) = facts.as_deref_mut()
+            {
+                facts.update(value);
+            }
+        };
+        update(file.as_bytes());
         match bounded(&directory.join(file), cap) {
             Ok(bytes) if file == library::METADATA_JSON => {
                 match library::metadata_without_saved(&bytes) {
                     Ok(facts) => {
-                        hash.update([1]);
-                        hash.update(facts);
+                        update(&[1]);
+                        update(&facts);
                     }
                     Err(_) => {
-                        hash.update([0]);
-                        hash.update(bytes);
+                        update(&[0]);
+                        update(&bytes);
                     }
                 }
             }
-            Ok(bytes) => hash.update(bytes),
-            Err(_) => hash.update(b"unavailable"),
+            Ok(bytes) => update(&bytes),
+            Err(_) => update(b"unavailable"),
         }
     }
     if let Ok(meta) = fs::symlink_metadata(directory.join(JOURNAL)) {
@@ -771,8 +789,8 @@ pub(crate) fn source_stamp(directory: &Path) -> Result<String> {
 }
 
 fn facts_summary_json(game: &GameSummary) -> Result<String> {
-    // Keep the serialized GameSummary shape readable by existing caches. The
-    // catalog's saved column is authoritative when projecting a History row.
+    // Keep the serialized GameSummary shape readable by existing caches. Live
+    // History reads Saved from the accepted snapshot.
     if game.saved {
         let mut facts = game.clone();
         facts.saved = false;
@@ -790,13 +808,7 @@ pub(crate) fn catalog_key(games: &[GameSummary]) -> Result<String> {
             (
                 g.timestamp.as_str(),
                 g.media_id.as_ref().map(MediaId::as_str),
-                serde_json::to_string(&(
-                    &g.recorded_at,
-                    &g.champion,
-                    &g.game_mode,
-                    g.saved,
-                    &g.match_group,
-                )),
+                serde_json::to_string(&(&g.recorded_at, &g.champion, &g.game_mode, &g.match_group)),
             )
         })
         .collect::<Vec<_>>();

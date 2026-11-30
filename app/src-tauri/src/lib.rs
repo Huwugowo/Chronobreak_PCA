@@ -275,17 +275,11 @@ async fn save_game(
     snapshot_token: String,
     game_timestamp: String,
     saved: bool,
-) -> Result<(), String> {
+) -> Result<library_coordinator::SavedRecording, String> {
     ensure_user_mutation_allowed(&state)?;
-    let id = game_timestamp.clone();
     state
         .library
-        .mutate(
-            &state.roots,
-            &snapshot_token,
-            Selection::Game(&game_timestamp),
-            move |path| library::save_game(path, &id, saved),
-        )
+        .save_game(&state.roots, &snapshot_token, game_timestamp, saved)
         .await
 }
 
