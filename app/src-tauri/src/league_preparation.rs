@@ -19,6 +19,8 @@ use tauri::{Emitter, Manager};
 mod changes;
 use changes::{Changes, Watch};
 
+const HISTORY_PREPARATION_BATCH: usize = 12;
+
 #[derive(Default)]
 struct Preparation {
     approved: Option<ApprovedRoot>,
@@ -494,50 +496,30 @@ async fn prepare_with_notice(
     let mut changed = Vec::new();
     // Reconcile even an empty library. A fresh UI and the headless helper use
     // the same stable catalog identity, independent of UI admission tokens.
-    let (current, projected_lp) = {
+    let projected_lp = {
         let root = library_root.clone();
         let cache = cache.to_owned();
         let games = Arc::clone(&games);
-        let completed = state.completed.clone();
-        let targets = targets.clone();
         let lp_targets = changes.ranked_lp.clone();
         let approved = approved.clone();
         let logical_root = logical_root.clone();
+        let cancelled = Arc::clone(stop);
         tokio::task::spawn_blocking(move || {
-            ensure!(
-                ApprovedRoot::new(&logical_root)? == approved,
-                "preparation root changed"
-            );
-            let mut index = Index::open(&cache, root.as_path())?;
-            index.reconcile(&games, "background")?;
-            let projected = if full || !lp_targets.is_empty() {
-                index.refresh_ranked_lp(&approved, &lp_targets, full)?
-            } else {
-                Vec::new()
+            let check = || {
+                ensure!(!cancelled.load(Ordering::Acquire), "preparation stopped");
+                ensure!(
+                    ApprovedRoot::new(&logical_root)? == approved,
+                    "preparation root changed"
+                );
+                Ok(())
             };
-            let mut pending = Vec::new();
-            for game in games
-                .iter()
-                .filter(|game| full || targets.contains(&game.timestamp))
-            {
-                let directory = root.as_path().join("games").join(&game.timestamp);
-                let (stamp, facts) = match league_index::preparation_stamps(&directory) {
-                    Ok(stamps) => stamps,
-                    Err(error) => {
-                        eprintln!("Chronobreak source preparation deferred: {error}");
-                        continue;
-                    }
-                };
-                let previously_prepared = completed
-                    .get(&directory)
-                    .is_some_and(|(source, _)| source == &stamp);
-                if !previously_prepared
-                    || !index.preparation_is_current(game, &stamp).unwrap_or(false)
-                {
-                    pending.push((game.clone(), directory, stamp, facts, previously_prepared));
-                }
+            let mut index = Index::open_for_card_preparation(&cache, root.as_path(), &check)?;
+            index.reconcile(&games, "background")?;
+            if full || !lp_targets.is_empty() {
+                index.refresh_ranked_lp(&approved, &lp_targets, full)
+            } else {
+                Ok(Vec::new())
             }
-            Ok::<_, anyhow::Error>((pending, projected))
         })
         .await??
     };
@@ -574,16 +556,34 @@ async fn prepare_with_notice(
             .is_some_and(|previous| same_catalog(previous, &games));
     state.approved = Some(approved.clone());
     state.games = Some(Arc::unwrap_or_clone(games));
-    // Make the entire catalog's inexpensive card facts available before a
-    // single recording's journal/overlay can occupy the worker for seconds.
-    let mut changed_facts = Vec::new();
-    for (game, directory, stamp, facts, _) in &current {
+    let targets = targets.into_iter().collect::<HashSet<_>>();
+    let candidates = state
+        .games
+        .iter()
+        .flatten()
+        .filter(|game| full || targets.contains(&game.timestamp))
+        .cloned()
+        .collect::<Vec<_>>();
+    // The accepted order is newest first. Publish checked facts as each
+    // bounded batch finishes, before touching any recording's journal.
+    let mut current = Vec::new();
+    for batch in candidates.chunks(HISTORY_PREPARATION_BATCH) {
         let root = approved.clone();
         let logical_root = logical_root.clone();
         let cache = cache.to_owned();
-        let checked_game = game.clone();
+        let batch = batch
+            .iter()
+            .map(|game| {
+                let directory = root.path().join("games").join(&game.timestamp);
+                let completed = state
+                    .completed
+                    .get(&directory)
+                    .map(|(stamp, _)| stamp.clone());
+                (game.clone(), directory, completed)
+            })
+            .collect::<Vec<_>>();
         let cancelled = Arc::clone(stop);
-        let checked_stamp = tokio::task::spawn_blocking(move || {
+        let pending = tokio::task::spawn_blocking(move || {
             let check = || {
                 ensure!(!cancelled.load(Ordering::Acquire), "preparation stopped");
                 ensure!(
@@ -592,37 +592,58 @@ async fn prepare_with_notice(
                 );
                 Ok(())
             };
-            check()?;
-            let mut index = Index::open(&cache, root.path())?;
-            match index.history_recording(root.path(), &checked_game, false, &check) {
-                Ok(source) => Ok(Some(source.stamp)),
-                Err(error) => {
-                    check()?;
-                    eprintln!("Chronobreak card facts unavailable: {error}");
-                    Ok::<_, anyhow::Error>(None)
+            let mut index = Index::open_for_card_preparation(&cache, root.path(), &check)?;
+            let mut pending = Vec::with_capacity(batch.len());
+            for (game, directory, completed) in batch {
+                check()?;
+                let (stamp, facts) = match league_index::preparation_stamps(&directory) {
+                    Ok(stamps) => stamps,
+                    Err(error) => {
+                        eprintln!("Chronobreak source preparation deferred: {error}");
+                        continue;
+                    }
+                };
+                let restoring = completed.as_ref() == Some(&stamp);
+                if restoring && index.preparation_is_current(&game, &stamp).unwrap_or(false) {
+                    continue;
                 }
+                let updated = match index.history_recording(root.path(), &game, false, &check) {
+                    Ok(source) => (source.stamp == stamp).then_some(source.history_updated),
+                    Err(error) => {
+                        check()?;
+                        eprintln!("Chronobreak card facts unavailable: {error}");
+                        None
+                    }
+                };
+                pending.push((game, directory, stamp, facts, restoring, updated));
             }
+            Ok::<_, anyhow::Error>(pending)
         })
         .await??;
-        if checked_stamp.as_ref() == Some(stamp) {
-            let previous = state.facts.insert(directory.clone(), *facts);
-            if previous.is_some_and(|previous| previous != *facts)
+        let mut changed_facts = Vec::new();
+        for (game, directory, stamp, facts, restoring, updated) in pending {
+            if let Some(updated) = updated
+                && state
+                    .facts
+                    .insert(directory.clone(), facts)
+                    .map_or(updated, |previous| previous != facts)
                 && let Some(media) = &game.media_id
             {
                 changed_facts.push(media.as_str().to_owned());
             }
+            current.push((game, directory, stamp, restoring));
+        }
+        if !changed_facts.is_empty() {
+            notice(state, PreparedNotice::Facts(&changed_facts));
         }
         tokio::task::yield_now().await;
     }
     let ranked_lp = state.observe_ranked_lp(projected_lp, same_root, full);
     notice(state, PreparedNotice::Catalog);
-    if !changed_facts.is_empty() {
-        notice(state, PreparedNotice::Facts(&changed_facts));
-    }
     if !ranked_lp.is_empty() {
         notice(state, PreparedNotice::RankedLp(&ranked_lp));
     }
-    for (game, directory, stamp, _, restoring) in current {
+    for (game, directory, stamp, restoring) in current {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -789,6 +810,99 @@ mod tests {
             league_index::catalog_key(&old).unwrap(),
             acknowledged.catalog_key
         );
+    }
+
+    #[tokio::test]
+    async fn publishes_newest_checked_cards_before_older_cards() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = ApprovedRoot::new(directory.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = HISTORY_PREPARATION_BATCH + 1;
+        for i in 0..count {
+            library::tests::write_matched_game_with_media(
+                root.path(),
+                &(100 + i).to_string(),
+                &format!("2026-08-06T10:{i:02}:00Z"),
+                false,
+                &MediaId::new_v4(),
+                &(9007199254740993_u64 + i as u64).to_string(),
+            );
+        }
+        let mut state = Preparation::default();
+        let mut published = 0;
+        prepare_with_notice(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &Changes::all(),
+            |_, notice| {
+                let PreparedNotice::Facts(changed) = notice else {
+                    return;
+                };
+                let writer = Index::open(cache.path(), root.path()).unwrap();
+                drop(writer);
+                let page = Index::reader(cache.path(), root.path())
+                    .unwrap()
+                    .history(
+                        &HistoryQuery {
+                            limit: count as u16,
+                            ..Default::default()
+                        },
+                        count,
+                    )
+                    .unwrap();
+                assert_eq!(page.rows.len(), count);
+                assert_eq!(
+                    changed.len(),
+                    if published == 0 {
+                        HISTORY_PREPARATION_BATCH
+                    } else {
+                        1
+                    }
+                );
+                published += changed.len();
+                for (i, row) in page.rows.iter().enumerate() {
+                    assert_eq!(row.game.timestamp, (100 + count - 1 - i).to_string());
+                    assert_eq!(row.history_ready, i < published);
+                }
+            },
+            || true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(published, count);
+    }
+
+    #[test]
+    fn card_preparation_waits_for_short_writer_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = ApprovedRoot::new(directory.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let owner = Index::open(cache.path(), root.path()).unwrap();
+        let (contended, observed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (cache, root) = (cache.path(), root.path());
+            let preparation = scope.spawn(move || {
+                let checks = std::cell::Cell::new(0);
+                Index::open_for_card_preparation(cache, root, &|| {
+                    let count = checks.get();
+                    checks.set(count + 1);
+                    if count == 1 {
+                        contended.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(1)).unwrap();
+                    }
+                    Ok(())
+                })
+                .is_ok()
+            });
+            observed.recv_timeout(Duration::from_secs(1)).unwrap();
+            drop(owner);
+            release.send(()).unwrap();
+            assert!(preparation.join().unwrap());
+        });
     }
 
     #[tokio::test]

@@ -699,7 +699,7 @@ struct PlaybackState {
     #[cfg(feature = "replay-benchmark")]
     benchmark_requests: Option<Arc<BenchmarkRequestTelemetry>>,
     ddragon_cache: PathBuf,
-    champion_lookups: Arc<ddragon::ChampionLookups>,
+    asset_lookups: Arc<ddragon::AssetLookups>,
     ddragon_root: ApprovedRoot,
     ddragon_client: reqwest::Client,
     allow_ddragon_network: bool,
@@ -827,7 +827,7 @@ pub async fn start(
         #[cfg(feature = "replay-benchmark")]
         benchmark_requests,
         ddragon_cache,
-        champion_lookups: Arc::default(),
+        asset_lookups: Arc::default(),
         ddragon_root,
         ddragon_client,
         allow_ddragon_network,
@@ -1098,7 +1098,7 @@ async fn ddragon_asset(
     let path = match ddragon::ensure_asset(
         &state.ddragon_client,
         &state.ddragon_cache,
-        &state.champion_lookups,
+        &state.asset_lookups,
         &version,
         &kind,
         &asset,
@@ -1126,7 +1126,7 @@ async fn ddragon_asset(
     .await;
     // Versioned icons are immutable. Browser reuse avoids repeated local requests
     // and lets low-priority preloads serve later scoreboard positions directly.
-    // Errors remain uncached so a later download/cache repair can recover.
+    // Fallbacks and errors remain uncached so a later lookup can use fresh bytes.
     if exact_version && response.status().is_success() {
         response.headers_mut().insert(
             CACHE_CONTROL,
@@ -1636,7 +1636,7 @@ mod tests {
             #[cfg(feature = "replay-benchmark")]
             benchmark_requests: None,
             ddragon_cache: directory.path().join("ddragon"),
-            champion_lookups: Arc::default(),
+            asset_lookups: Arc::default(),
             ddragon_root: ApprovedRoot::new(directory.path()).unwrap(),
             ddragon_client: reqwest::Client::new(),
             allow_ddragon_network: true,

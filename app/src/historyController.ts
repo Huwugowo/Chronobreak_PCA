@@ -20,6 +20,7 @@ type Context = {
   acceptedGames: ReadonlyMap<string, GameSummary>;
   revision: number;
   queriedRevision: number;
+  catalogCatchUp: boolean;
 };
 type Dependencies = {
   current: (origin: LibraryOrigin) => boolean;
@@ -32,6 +33,11 @@ const needsPreparation = (progress: ImportProgress) =>
   progress.status === "pending" || (progress.status === "ready" && progress.history_ready === false);
 const afterCursor = (part: HistoryCursor, cursor: HistoryCursor) => part.recorded_at < cursor.recorded_at ||
   (part.recorded_at === cursor.recorded_at && part.media_id > cursor.media_id);
+const usesPreparedMembership = ({ queue, queue_id, outcome, champion, mode, search, participant_riot_id, player_riot_id,
+  tags, event_kind, stolen, minimum_kill_streak, role }: HistoryQuery) =>
+  queue != null || queue_id != null || outcome != null || champion != null || mode != null ||
+  search != null || participant_riot_id != null || player_riot_id != null || !!tags?.length || event_kind != null ||
+  stolen != null || minimum_kill_streak != null || role != null;
 
 /** Read-only preparation status and short queries; the backend owns all imports. */
 export class HistoryController {
@@ -96,6 +102,7 @@ export class HistoryController {
       acceptedGames: new Map(games.map(game => [game.timestamp, game])),
       revision: 0,
       queriedRevision: -1,
+      catalogCatchUp: false,
     } : null;
     clearTimeout(this.timer);
     this.pending.clear(); this.catalogAfter = null; this.catalogPending = origin !== null;
@@ -104,6 +111,11 @@ export class HistoryController {
     this.publish({ page: retainedPage, loading: origin !== null, indexing: origin !== null,
       initializing: origin !== null && !retainedPage, error: null, indexIssue: null,
       laterPage: !!retainedPage && this.state.laterPage });
+    const context = this.context, generation = this.queryGeneration;
+    // Let an initial filter published in the same turn supply the first query.
+    if (context) queueMicrotask(() => {
+      if (this.current(context) && generation === this.queryGeneration) this.requestQuery(undefined, true);
+    });
     this.schedule();
   }
 
@@ -157,12 +169,7 @@ export class HistoryController {
       const changed = new Set(media);
       const matches = this.context.games.filter(game => game.media_id && changed.has(game.media_id));
       if (!matches.length) return;
-      const { queue, queue_id, outcome, champion, mode, search, participant_riot_id, player_riot_id,
-        tags, event_kind, stolen, minimum_kill_streak, role } = this.query;
-      const affectsMembership = queue != null || queue_id != null || outcome != null || champion != null || mode != null ||
-        search != null || participant_riot_id != null || player_riot_id != null || !!tags?.length || event_kind != null ||
-        stolen != null || minimum_kill_streak != null || role != null;
-      if (!affectsMembership && !this.groupsOnCurrentPage(matches)) return;
+      if (!usesPreparedMembership(this.query) && !this.groupsOnCurrentPage(matches)) return;
     }
     this.context.revision++;
     this.refreshQuery();
@@ -208,11 +215,22 @@ export class HistoryController {
   }
   private pumpQuery() {
     const context = this.context;
-    if (!context || !this.current(context) || this.catalogPending || this.queryActive || !this.queryPending) return;
+    if (!context || !this.current(context) || this.queryActive || !this.queryPending) return;
     this.queryPending = false; this.queryActive = true; this.queryDirty = false;
+    context.catalogCatchUp = false;
     const generation = this.queryGeneration, query = this.query, actionId = this.queryActionId, revision = context.revision;
+    const duringDiscovery = this.catalogPending;
+    const catchUp = () => {
+      if (!duringDiscovery) return;
+      // A status page can first see a recording after its facts were published.
+      // Revisit an incomplete early result once after successful discovery.
+      if (this.catalogPending) context.catalogCatchUp = true;
+      else if (this.state.indexIssue?.kind !== "failed") this.queryDirty = true;
+    };
     this.observeQuery("history_query_dispatched", generation, actionId);
+    let readSettled = false;
     void (async () => this.api.history(context.origin.token, query))().then(page => {
+      readSettled = true;
       this.observeQuery("history_query_completed", generation, actionId, page.rows.length);
       if (!this.current(context) || generation !== this.queryGeneration) {
         this.observeQuery("history_query_superseded", generation, actionId);
@@ -230,12 +248,14 @@ export class HistoryController {
       });
       context.queriedRevision = revision;
       const accepted = rows.some((row, index) => row !== page.rows[index]) ? { ...page, rows } : page;
+      if (rows.some(row => row.history_ready === false) || (page.unknown_recordings > 0 && usesPreparedMembership(query))) catchUp();
       this.publish({ page: accepted, laterPage: !!query.after, loading: false, error: null });
       this.observeQuery("history_query_admitted", generation, actionId, page.rows.length);
     }).catch(error => {
       this.observeQuery("history_query_error", generation, actionId);
       if (this.current(context) && generation === this.queryGeneration) {
         context.queriedRevision = revision;
+        if (!readSettled) catchUp();
         this.publish({ loading: false, error: libraryError(error) });
       }
     }).finally(() => {
@@ -269,11 +289,12 @@ export class HistoryController {
     void (async (): Promise<CatalogPage | ImportProgress> => catalog ? this.api.catalog(context.origin.token, this.catalogAfter, context.origin)
       : this.api.recording(context.origin.token, next![0], context.origin))().then(result => {
       if (!this.current(context)) return;
-      let changed = catalog;
+      let changed = false;
       if (catalog) {
         const page = result as CatalogPage;
         if (page.snapshot_token !== context.origin.token) throw new Error("Stale index page");
         this.catalogAfter = page.next; this.catalogPending = page.next !== null;
+        changed = !this.catalogPending && context.catalogCatchUp;
         for (const item of page.items) {
           if (item.error || item.progress?.status === "unavailable") this.publish({ indexIssue: { kind: "limited" } });
           if (item.progress && item.media_id && needsPreparation(item.progress)) this.pending.set(item.game_timestamp,
@@ -289,16 +310,13 @@ export class HistoryController {
         if (progress.status === "unavailable") this.publish({ indexIssue: { kind: "limited" } });
       }
       this.publish({ indexing: this.catalogPending || this.pending.size > 0 });
-      // Preserve input queued before the catalog token existed. Recording
-      // imports can continue independently once catalog admission completes.
       if (changed) { context.revision++; this.refreshQuery(); }
     }).catch(error => {
       if (this.current(context)) {
         // Retry requires a new accepted refresh, avoiding an idle failure loop.
         this.catalogPending = false; this.pending.clear();
-        context.revision++;
         this.publish({ indexing: false, indexIssue: { kind: "failed", message: libraryError(error) } });
-        this.refreshQuery();
+        if (!catalog) { context.revision++; this.refreshQuery(); }
       }
     }).finally(() => { this.importActive = false; this.finishInitialization(context); this.schedule(); });
   }

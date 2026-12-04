@@ -384,7 +384,7 @@ it("renders Games from the core snapshot when Data Dragon enrichment fails", asy
   expect(status()).toBe("Some match data is unavailable. Results may be incomplete.");
   queues.find(button => button.textContent === "All")!.click();
   setHistory(settled);
-  const stats={source:"final_eog" as const,kills:6,deaths:2,assists:9,items:[0,null],keystone_id:9923,secondary_style:8000,summoner_spells:["4","6"],creep_score:136,duration_seconds:985,evidence:null,final_evidence:null,game_tick:null};
+  const stats={source:"final_eog" as const,kills:6,deaths:2,assists:9,items:[0,null,6672],keystone_id:9923,secondary_style:8000,summoner_spells:["4","6"],creep_score:136,duration_seconds:985,evidence:null,final_evidence:null,game_tick:null};
   const eventTag = assigned(pentakill, "detected");
   setHistory({...history(),page:{rows:[{media_id:game.media_id!,game,stats,event_tag:eventTag,index_status:"ready"}],next:null,indexed_recordings:1,catalog_recordings:1,unknown_recordings:0}});
   const badge = host.querySelector('[class*="detectedBadge"]')!;
@@ -397,6 +397,8 @@ it("renders Games from the core snapshot when Data Dragon enrichment fails", asy
   expect(host.textContent).not.toContain("Final EOG"); expect(host.textContent).not.toContain("PERFECT KDA");
   expect(host.querySelector('[aria-label="Final creep score"]')?.textContent).toBe("CS 1368.3 / min");
   setAssets({...ddragon,state:"ready",asset_base_url:"http://assets.test/ddragon/16.20.1"});
+  expect([...host.querySelectorAll('[class*="itemSlot"]')].map(slot => slot.querySelector("img")?.getAttribute("src") ?? null))
+    .toEqual([null, null, "http://assets.test/ddragon/16.20.1/item/6672", null, null, null, null]);
   expect([...host.querySelectorAll("[class*=spells] img")].map(img=>img.getAttribute("src"))).toEqual(["http://assets.test/ddragon/16.20.1/spell/4","http://assets.test/ddragon/16.20.1/spell/6"]);
   const primary = host.querySelector('[title="Keystone rune"] img')!;
   const secondary = host.querySelector('[title="Secondary rune tree"] img')!;

@@ -542,7 +542,7 @@ impl Index {
             if let Some(result) = result {
                 game.apply_final_result(&serde_json::from_str::<ResultFile>(&result)?);
             } else {
-                let stats = self.history_stats(&MediaId::parse(&media)?, None)?;
+                let stats = self.history_stats(&MediaId::parse(&media)?)?;
                 if let Some(spells) = stats.summoner_spells {
                     game.fill_spells(spells);
                 }

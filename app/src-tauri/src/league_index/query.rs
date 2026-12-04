@@ -22,9 +22,11 @@ macro_rules! ranked_lp_projection {
 // Uncorrelated player and tag checks prune candidates before card lookup.
 pub(super) const HISTORY_SQL: &str = concat!("
     /* match tag candidates */
-    SELECT r.media_id,r.summary_json,r.result_json,r.telemetry_status,r.facts_current,g.recorded_at,g.media_id,r.saved, ",
+    SELECT r.media_id,r.summary_json,
+        CASE WHEN r.facts_current=1 AND r.history_result_json IS NULL THEN r.result_json END,
+        r.telemetry_status,r.facts_current,g.recorded_at,g.media_id,r.saved, ",
     // Keep query-plan measurements on the production shape.
-    ranked_lp_projection!(), "
+    ranked_lp_projection!(), ", CASE WHEN r.facts_current=1 THEN r.history_result_json END
     FROM recordings g INDEXED BY recordings_date CROSS JOIN recordings r ON r.media_id=(
         SELECT part.media_id FROM recordings part WHERE part.match_group=g.match_group
         ORDER BY CASE
@@ -269,14 +271,14 @@ impl HistoryQueue {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StatsSource {
     FinalEog,
     RecordedSnapshot,
     Unavailable,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct HistoryStats {
     pub source: StatsSource,
     pub kills: Option<u64>,
@@ -311,6 +313,25 @@ impl HistoryStats {
         }
     }
 }
+/// Only the final facts read by History. The full result remains available to
+/// consumers such as clip headers, and record sources stay authoritative.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FinalHistoryFacts {
+    summary: chronobreak_league_data::Summary,
+    stats: HistoryStats,
+    participants: Option<Vec<library::ReplayParticipant>>,
+}
+
+impl FinalHistoryFacts {
+    pub(super) fn from_result(result: &ResultFile) -> Self {
+        Self {
+            summary: result.summary(),
+            stats: final_history_stats(result),
+            participants: final_history_participants(result),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct HistoryRow {
     pub media_id: MediaId,
@@ -338,6 +359,105 @@ pub(crate) struct HistoryPage {
 pub(crate) struct SourceScope {
     pub source: obs::SourceEpoch,
     pub local_participant: Option<obs::ParticipantId>,
+}
+
+fn final_history_participants(result: &ResultFile) -> Option<Vec<library::ReplayParticipant>> {
+    if !result.teams.iter().any(|team| !team.players.is_empty()) {
+        return None;
+    }
+    let local_team = result.local_player.as_ref().and_then(|p| p.team_id);
+    let roster = || result.teams.iter().flat_map(|team| &team.players);
+    let mut marked = roster().filter(|player| player.is_local);
+    let local_player = match (marked.next(), marked.next()) {
+        (Some(player), None) => Some(player),
+        (None, None) => result
+            .local_player
+            .as_ref()
+            .and_then(|player| player.riot_id.as_deref())
+            .filter(|name| name.contains('#'))
+            .and_then(|name| {
+                let mut matches = roster().filter(|player| {
+                    player
+                        .riot_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(name))
+                });
+                matches.next().filter(|_| matches.next().is_none())
+            }),
+        _ => None,
+    };
+    Some(
+        result
+            .teams
+            .iter()
+            .flat_map(|team| {
+                team.players.iter().map(move |player| {
+                    let team_id = match (team.team_id, player.team_id) {
+                        (Some(a), Some(b)) if a != b => None,
+                        (a, b) => a.or(b),
+                    };
+                    library::ReplayParticipant {
+                        is_local: local_player.is_some_and(|local| std::ptr::eq(local, player)),
+                        summoner_name: player
+                            .riot_id
+                            .clone()
+                            .unwrap_or_else(|| "Unresolved player".into()),
+                        champion: player
+                            .champion_name
+                            .clone()
+                            .or_else(|| {
+                                player
+                                    .champion_id
+                                    .filter(|&id| id > 0)
+                                    .map(|id| id.to_string())
+                            })
+                            .unwrap_or_else(|| "Unknown".into()),
+                        relation: match (local_team, team_id) {
+                            (Some(a), Some(b)) if a == b => library::EventRelation::Ally,
+                            (Some(_), Some(_)) => library::EventRelation::Enemy,
+                            _ => library::EventRelation::Neutral,
+                        },
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+fn final_history_stats(result: &ResultFile) -> HistoryStats {
+    let p = result.local_player.as_ref();
+    HistoryStats {
+        source: StatsSource::FinalEog,
+        summoner_spells: p.map(|p| {
+            [p.spell1_id, p.spell2_id].map(|id| {
+                id.filter(|id| *id > 0 && u32::try_from(*id).is_ok())
+                    .map(|id| id.to_string())
+            })
+        }),
+        kills: p.and_then(|p| p.stats.kills),
+        deaths: p.and_then(|p| p.stats.deaths),
+        assists: p.and_then(|p| p.stats.assists),
+        keystone_id: p
+            .and_then(|p| p.perks.first())
+            .and_then(|perk| perk.id)
+            .filter(|id| *id > 0 && u32::try_from(*id).is_ok()),
+        secondary_style: p
+            .and_then(|p| p.secondary_style)
+            .filter(|id| *id > 0 && u32::try_from(*id).is_ok()),
+        creep_score: p
+            .and_then(|p| p.stats.minions.zip(p.stats.jungle_minions))
+            .and_then(|(lane, neutral)| lane.checked_add(neutral))
+            .filter(|total| *total <= chronobreak_league_data::MAX_COUNTER),
+        duration_seconds: result.duration_seconds.filter(|seconds| *seconds > 0),
+        items: result
+            .source_facts
+            .local_player
+            .as_ref()
+            .and_then(|p| p.items.clone()),
+        evidence: None,
+        final_evidence: result.evidence.clone(),
+        game_tick: None,
+    }
 }
 
 impl Index {
@@ -700,6 +820,13 @@ impl Index {
             legacy_sql = HISTORY_SQL.replace(ranked_lp_projection!(), "NULL");
             &legacy_sql
         };
+        let legacy_result_sql;
+        let sql = if self.history_result_ready {
+            sql
+        } else {
+            legacy_result_sql = sql.replace("r.history_result_json", "NULL");
+            &legacy_result_sql
+        };
         let saved_media = snapshot
             .filter(|_| query.saved_only == Some(true))
             .map(|snapshot| serde_json::to_string(snapshot.saved_media.as_ref()))
@@ -786,34 +913,51 @@ impl Index {
                 next = last_cursor;
                 break;
             }
-            let media = MediaId::parse(&row.get::<_, String>(0)?)?;
-            // Check SQLite text lengths before allocating/deserializing the row.
-            input_bytes += row.get_ref(1)?.as_str()?.len();
-            if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(2)? {
-                input_bytes += bytes.len();
-            }
-            ensure!(input_bytes <= MAX_RESPONSE_BYTES, "history input capacity");
             let current: bool = row.get(4)?;
-            let result: Option<String> = if current { row.get(2)? } else { None };
-            let result: Option<ResultFile> =
-                result.map(|r| serde_json::from_str(&r)).transpose()?;
-            let stats = if current {
-                self.history_stats(&media, result.as_ref())?
+            // Check SQLite text lengths before allocating/deserializing the row.
+            let summary_json = row.get_ref(1)?.as_str()?;
+            let legacy_result = row.get_ref(2)?.as_str_or_null()?;
+            let compact_result = row.get_ref(9)?.as_str_or_null()?;
+            let row_bytes =
+                summary_json.len() + compact_result.or(legacy_result).map_or(0, str::len);
+            if row_bytes > MAX_RESPONSE_BYTES - input_bytes {
+                ensure!(last_cursor.is_some(), "history row input capacity");
+                next = last_cursor;
+                break;
+            }
+            input_bytes += row_bytes;
+            let media = MediaId::parse(&row.get::<_, String>(0)?)?;
+            let result: Option<FinalHistoryFacts> = if let Some(compact) = compact_result {
+                Some(serde_json::from_str(compact)?)
+            } else if let Some(legacy) = legacy_result {
+                let result = serde_json::from_str::<ResultFile>(legacy)?;
+                Some(FinalHistoryFacts::from_result(&result))
             } else {
-                HistoryStats::unavailable()
+                None
             };
-            let mut game: GameSummary = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let mut game: GameSummary = serde_json::from_str(summary_json)?;
             game.saved = match snapshot {
                 Some(snapshot) => snapshot.saved_media.contains(&media),
                 None => row.get(7)?,
             };
-            if current {
-                game.league_result = result.as_ref().map(ResultFile::summary);
-            }
-            game.participants = if current {
-                self.history_participants(&media, result.as_ref())?
+            let stats = if current {
+                game.league_result = result.as_ref().map(|facts| facts.summary);
+                match result {
+                    Some(facts) => {
+                        game.participants = match facts.participants {
+                            Some(participants) => participants,
+                            None => self.history_participants(&media)?,
+                        };
+                        facts.stats
+                    }
+                    None => {
+                        game.participants = self.history_participants(&media)?;
+                        self.history_stats(&media)?
+                    }
+                }
             } else {
-                Vec::new()
+                game.participants.clear();
+                HistoryStats::unavailable()
             };
             let item = HistoryRow {
                 media_id: media,
@@ -881,68 +1025,7 @@ impl Index {
         })
     }
 
-    fn history_participants(
-        &self,
-        media: &MediaId,
-        result: Option<&ResultFile>,
-    ) -> Result<Vec<library::ReplayParticipant>> {
-        if let Some(result) = result.filter(|r| r.teams.iter().any(|t| !t.players.is_empty())) {
-            let local_team = result.local_player.as_ref().and_then(|p| p.team_id);
-            let roster = || result.teams.iter().flat_map(|team| &team.players);
-            let mut marked = roster().filter(|player| player.is_local);
-            let local_player = match (marked.next(), marked.next()) {
-                (Some(player), None) => Some(player),
-                (None, None) => result
-                    .local_player
-                    .as_ref()
-                    .and_then(|player| player.riot_id.as_deref())
-                    .filter(|name| name.contains('#'))
-                    .and_then(|name| {
-                        let mut matches = roster().filter(|player| {
-                            player
-                                .riot_id
-                                .as_deref()
-                                .is_some_and(|id| id.eq_ignore_ascii_case(name))
-                        });
-                        matches.next().filter(|_| matches.next().is_none())
-                    }),
-                _ => None,
-            };
-            return Ok(result
-                .teams
-                .iter()
-                .flat_map(|team| {
-                    team.players.iter().map(move |player| {
-                        let team_id = match (team.team_id, player.team_id) {
-                            (Some(a), Some(b)) if a != b => None,
-                            (a, b) => a.or(b),
-                        };
-                        library::ReplayParticipant {
-                            is_local: local_player.is_some_and(|local| std::ptr::eq(local, player)),
-                            summoner_name: player
-                                .riot_id
-                                .clone()
-                                .unwrap_or_else(|| "Unresolved player".into()),
-                            champion: player
-                                .champion_name
-                                .clone()
-                                .or_else(|| {
-                                    player
-                                        .champion_id
-                                        .filter(|&id| id > 0)
-                                        .map(|id| id.to_string())
-                                })
-                                .unwrap_or_else(|| "Unknown".into()),
-                            relation: match (local_team, team_id) {
-                                (Some(a), Some(b)) if a == b => library::EventRelation::Ally,
-                                (Some(_), Some(_)) => library::EventRelation::Enemy,
-                                _ => library::EventRelation::Neutral,
-                            },
-                        }
-                    })
-                })
-                .collect());
-        }
+    fn history_participants(&self, media: &MediaId) -> Result<Vec<library::ReplayParticipant>> {
         // One complete observed roster from one source; never combine epochs or
         // infer a team from names. Pending imports cannot supply partial hints.
         let latest: Option<(String, u64, u64, Option<u64>)> = self.db.query_row(
@@ -997,46 +1080,7 @@ impl Index {
             .collect())
     }
 
-    pub(super) fn history_stats(
-        &self,
-        media: &MediaId,
-        result: Option<&ResultFile>,
-    ) -> Result<HistoryStats> {
-        if let Some(result) = result {
-            let p = result.local_player.as_ref();
-            return Ok(HistoryStats {
-                source: StatsSource::FinalEog,
-                summoner_spells: p.map(|p| {
-                    [p.spell1_id, p.spell2_id].map(|id| {
-                        id.filter(|id| *id > 0 && u32::try_from(*id).is_ok())
-                            .map(|id| id.to_string())
-                    })
-                }),
-                kills: p.and_then(|p| p.stats.kills),
-                deaths: p.and_then(|p| p.stats.deaths),
-                assists: p.and_then(|p| p.stats.assists),
-                keystone_id: p
-                    .and_then(|p| p.perks.first())
-                    .and_then(|perk| perk.id)
-                    .filter(|id| *id > 0 && u32::try_from(*id).is_ok()),
-                secondary_style: p
-                    .and_then(|p| p.secondary_style)
-                    .filter(|id| *id > 0 && u32::try_from(*id).is_ok()),
-                creep_score: p
-                    .and_then(|p| p.stats.minions.zip(p.stats.jungle_minions))
-                    .and_then(|(lane, neutral)| lane.checked_add(neutral))
-                    .filter(|total| *total <= chronobreak_league_data::MAX_COUNTER),
-                duration_seconds: result.duration_seconds.filter(|seconds| *seconds > 0),
-                items: result
-                    .source_facts
-                    .local_player
-                    .as_ref()
-                    .and_then(|p| p.items.clone()),
-                evidence: None,
-                final_evidence: result.evidence.clone(),
-                game_tick: None,
-            });
-        }
+    pub(super) fn history_stats(&self, media: &MediaId) -> Result<HistoryStats> {
         let latest = self.db.query_row("SELECT r.run_id,r.epoch,r.observation_id,s.local_participant,r.game_tick,e.data
             FROM rosters r JOIN scopes s ON s.media_id=r.media_id AND s.run_id=r.run_id AND s.epoch=r.epoch
             JOIN evidence e ON e.media_id=r.media_id AND e.run_id=r.run_id AND e.epoch=r.epoch AND e.observation_id=r.observation_id

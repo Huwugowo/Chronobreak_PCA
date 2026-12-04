@@ -362,6 +362,7 @@ function GamesLibrary(props: Props) {
                   "champion",
                   game().champion === "Unknown" ? null : game().champion,
                 );
+                const itemAsset = (slot: number) => ddragonAsset(props.ddragon, "item", stats().items?.[slot] || null);
                 const recordedAt = () => parts()[parts().length - 1]?.recorded_at ?? game().recorded_at;
                 const date = () => recordedAt() ? formatDate(recordedAt(), true) : "—";
                 const time = () => recordedAt() ? formattedTime(recordedAt()) : "—";
@@ -544,9 +545,9 @@ function GamesLibrary(props: Props) {
                             <For each={itemSlots}>
                               {(slot) => (
                                 <span class={matchStyles.itemSlot}>
-                                  <Show when={ddragonAsset(props.ddragon, "item", stats().items?.[slot])}>
+                                  <Show when={itemAsset(slot)}>
                                     <img
-                                      src={ddragonAsset(props.ddragon, "item", stats().items?.[slot])!}
+                                      src={itemAsset(slot)!}
                                       alt=""
                                       loading={imageLoading()}
                                       decoding="async"

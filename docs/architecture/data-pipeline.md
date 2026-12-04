@@ -95,15 +95,16 @@ revalidates the logical path against that captured approval before each unit,
 so alias retargeting and directory replacement still invalidate work.
 The cached catalog is bound to its captured approval; a different approval
 requires full discovery even when only an incremental notification arrives.
-Preparation publishes the entire pending catalog's small metadata/final-result
-card facts before importing any full journal. Card freshness has its own source
-stamp and `history_ready` status. After the card facts commit, desktop preparation
-notifies Match History when the catalog differs from the accepted snapshot.
-History reconciles that snapshot and reruns the current filtered page at its
-existing cursor. A new publication hint can interrupt replay preparation between
-bounded units so that an older replay import cannot delay new card facts. Journal
-imports retain validated card facts between bounded batches. A real result or
-source change must revalidate those facts rather than preserving old enrichment.
+Preparation checks pending card facts newest first in batches of up to 12
+recordings before importing any full journal. It releases the writer after each
+batch and notifies the desktop about checked facts that became available or
+changed. Card freshness has its own source stamp and `history_ready` status.
+Desktop preparation also notifies Match History when the catalog differs from
+the accepted snapshot. History reconciles that snapshot and reruns the current
+filtered page at its existing cursor. A new publication hint can interrupt replay
+preparation between bounded units so an older replay import cannot delay new
+card facts. Journal imports retain validated card facts between bounded batches.
+A result or source change requires revalidation.
 Each preparation unit streams at most 32 committed journal batches into one
 atomic SQL transaction, or reconstructs one bounded overlay page, then releases
 the writer and connection and yields without a fixed inter-unit delay. Every
@@ -131,9 +132,9 @@ Startup, root/cache replacement and notification errors/overflow request an
 authoritative games scan. A five-minute recovery scan catches missed events or
 filesystems without notifications. Recovery fingerprints each source once for
 the cache readiness check and still checks completed overlays against their
-committed revisions. Transient writer contention retains the dirty
-work with a five-second backoff; each bounded page checks ownership independently
-without repeating catalog reconciliation. Unchanged summaries keep their search
+committed revisions. Card preparation allows up to 150 ms for a writer handoff.
+Sustained contention retains the dirty work with a five-second backoff. Each
+bounded page checks ownership independently. Unchanged summaries keep their search
 facts current when other recordings enter/leave the catalog. A bad recording
 settles as unavailable for its source version without blocking later recordings.
 
@@ -162,17 +163,33 @@ reads final recording facts separately from timeline and overlay reads. A
 checked facts change refreshes the matching viewer and affected History rows.
 An LP-only receipt refreshes the displayed match group. Replay preparation
 notices reuse healthy scopes, windows and overlay data on the same revision.
-History status polling refreshes queries when card readiness or full preparation
-changes, not after unchanged pending responses. Background refreshes retain the
-foreground loading state, and equal roster contents retain their mounted nodes.
+History queries start from the accepted snapshot while catalog status discovery
+continues. Each query checks the exact catalog key in its SQLite read transaction.
+The existing recording projection stores a compact History payload with final
+outcome, card stats and participant display facts. The preparer publishes it with
+the same checked result and source stamp. Existing caches gain the column in place
+and keep their replay projections. A row prepared by an older build uses its
+checked result until background preparation fills the compact payload.
+The existing keyset cursor resumes a page shortened by the checked-facts input
+budget from its last returned match.
+Status polling refreshes queries when preparation changes. An early query that
+encounters unavailable or incomplete data can catch up once after discovery.
+Background refreshes retain the foreground loading state, and equal roster
+contents retain their mounted nodes.
 Known stale card facts are withheld until their source stamp is validated again.
 
 At desktop startup, Data Dragon publishes the newest complete local manifest
 cache before awaiting its online version check. A background patch check can
-cache newer manifests without changing the window's active artwork URLs.
-On a cache miss, the artwork route checks cached keys in earlier patches before
-requesting the asset remotely. Only exact-patch responses receive the immutable
-cache directive. Match History prepares approaching cards independently and
+cache newer manifests for the next launch without changing the window's active
+artwork URLs. When the requested patch lacks an icon, the route can immediately
+serve an older icon whose manifest identity agrees with the requested asset. It
+queues a background download for the exact patch. Requests with no cached icon
+await the same queue, which shares one job per exact cache path, limits concurrent
+downloads to six, and briefly backs off after a failure. Exact downloads are
+published atomically. Fallback responses remain uncached, so a later lookup can
+use the refreshed icon. Only exact-patch responses receive the immutable cache
+directive. Empty History item slots make no artwork request.
+Match History prepares approaching cards independently and
 reveals each when its checked facts and local artwork are ready. After 400 ms an
 approaching card can show available content and remain playable while late facts
 or artwork settle.

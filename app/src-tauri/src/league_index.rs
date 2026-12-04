@@ -52,6 +52,7 @@ pub(crate) struct Index {
     db: Connection,
     history_coverage_ready: bool,
     ranked_lp_ready: bool,
+    history_result_ready: bool,
     _writer: Option<fs::File>,
 }
 
@@ -84,10 +85,13 @@ impl Index {
         )?;
         // All statements in this short-lived reader see one WAL snapshot.
         db.execute_batch("BEGIN DEFERRED")?;
-        let (cache_root, version, history_coverage_ready, ranked_lp_ready): (String, i64, bool, bool) = db.query_row(
-            "SELECT root,version,EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_coverage_counts'),EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recordings_ranked_lp') FROM cache_identity",
+        let (cache_root, version, history_coverage_ready, ranked_lp_ready, history_result_ready): (String, i64, bool, bool, bool) = db.query_row(
+            "SELECT root,version,EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_coverage_counts'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recordings_ranked_lp'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='invalidate_history_result')
+             FROM cache_identity",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         ensure!(
             cache_root == root.to_str().context("index root encoding")? && version == VERSION,
@@ -97,12 +101,36 @@ impl Index {
             db,
             history_coverage_ready,
             ranked_lp_ready,
+            history_result_ready,
             _writer: None,
         })
     }
 
     pub(crate) fn open(cache: &Path, root: &Path) -> Result<Self> {
         let writer = Self::writer_lock(cache, root)?;
+        Self::open_locked(cache, root, Some(writer))
+    }
+
+    pub(crate) fn open_for_card_preparation(
+        cache: &Path,
+        root: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let writer = Self::writer_lock_file(cache, root)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            check()?;
+            match writer.try_lock() {
+                Ok(()) => break,
+                // Startup catalog reconciliation often holds the writer just
+                // briefly. Only sustained contention needs the worker's backoff.
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("index preparation already owned"),
+            }
+        }
+        check()?;
         Self::open_locked(cache, root, Some(writer))
     }
 
@@ -165,11 +193,12 @@ impl Index {
             PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608;
             PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")?;
         let root = root.to_str().context("index root encoding")?;
-        let (has_identity_table, ranked_lp_ready): (bool, bool) = db.query_row(
+        let (has_identity_table, ranked_lp_ready, history_result_ready): (bool, bool, bool) = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cache_identity'),
-                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recordings_ranked_lp')",
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recordings_ranked_lp'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='invalidate_history_result')",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let identity: Option<(String, i64)> = if has_identity_table {
             db.query_row("SELECT root,version FROM cache_identity", [], |r| {
@@ -199,10 +228,25 @@ impl Index {
         if !ranked_lp_ready {
             Self::install_ranked_lp_projection(&mut db)?;
         }
+        if !history_result_ready {
+            let tx = db.transaction()?;
+            // Keep existing replay and search projections. An older writer can
+            // still update a result, which invalidates the derived card facts.
+            tx.execute_batch(
+                "ALTER TABLE recordings ADD COLUMN history_result_json TEXT;
+                 CREATE TRIGGER invalidate_history_result AFTER UPDATE OF result_json ON recordings
+                 WHEN NEW.result_json IS NOT OLD.result_json
+                 BEGIN
+                     UPDATE recordings SET history_result_json=NULL WHERE media_id=NEW.media_id;
+                 END;",
+            )?;
+            tx.commit()?;
+        }
         Ok(Self {
             db,
             history_coverage_ready: true,
             ranked_lp_ready: true,
+            history_result_ready: true,
             _writer: writer,
         })
     }
@@ -406,8 +450,15 @@ impl Index {
         if !rebuild {
             let current: bool = self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM recordings WHERE media_id=?1 AND bundle=?2
-                 AND history_stamp=?3 AND summary_json=?4 AND timeline_json=?5 AND facts_current=1)",
-                params![media.as_str(), summary.timestamp, stamp, summary_json, timeline_json],
+                 AND history_stamp=?3 AND summary_json=?4 AND timeline_json=?5 AND facts_current=1
+                 AND (result_json IS NULL OR history_result_json IS NOT NULL))",
+                params![
+                    media.as_str(),
+                    summary.timestamp,
+                    stamp,
+                    summary_json,
+                    timeline_json
+                ],
                 |r| r.get(0),
             )?;
             if current {
@@ -420,6 +471,7 @@ impl Index {
                     directory,
                     timeline: descriptor.media_timeline,
                     stamp,
+                    history_updated: false,
                 });
             }
         }
@@ -469,6 +521,10 @@ impl Index {
             )?;
         }
         let result_json = result.as_ref().map(serde_json::to_string).transpose()?;
+        let history_result_json = result
+            .as_ref()
+            .map(|result| serde_json::to_string(&query::FinalHistoryFacts::from_result(result)))
+            .transpose()?;
         let previous_result: Option<String> = tx
             .query_row(
                 "SELECT result_json FROM recordings WHERE media_id=?1",
@@ -503,8 +559,9 @@ impl Index {
             "history source changed during preparation"
         );
         tx.execute(
-            "UPDATE recordings SET timeline_json=?2,history_stamp=?3,facts_current=1,ranked_lp_delta=?4 WHERE media_id=?1",
-            params![media.as_str(), timeline_json, stamp, ranked_lp],
+            "UPDATE recordings SET timeline_json=?2,history_stamp=?3,facts_current=1,ranked_lp_delta=?4,
+                history_result_json=?5 WHERE media_id=?1",
+            params![media.as_str(), timeline_json, stamp, ranked_lp, history_result_json],
         )?;
         Self::refresh_history_summary(&tx, &media)?;
         match_tags::refresh_dirty(&tx)?;
@@ -513,6 +570,7 @@ impl Index {
             directory,
             timeline: descriptor.media_timeline,
             stamp,
+            history_updated: true,
         })
     }
 
@@ -667,6 +725,7 @@ pub(crate) struct RecordingSource {
     directory: PathBuf,
     timeline: chronobreak_replay_time::MediaTimelineV2,
     pub(crate) stamp: String,
+    pub(crate) history_updated: bool,
 }
 fn sql_u64(value: u64) -> Result<i64> {
     value

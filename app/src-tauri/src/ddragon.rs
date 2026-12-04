@@ -2,10 +2,11 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use tokio::sync::{Semaphore, watch};
 
 use crate::config;
 
@@ -114,10 +115,10 @@ pub fn resolve_item_name(
         .map(str::to_owned))
 }
 
-pub async fn ensure_asset(
+pub(crate) async fn ensure_asset(
     client: &reqwest::Client,
     cache_directory: &Path,
-    champions: &ChampionLookups,
+    lookups: &AssetLookups,
     version: &str,
     kind: &str,
     asset: &str,
@@ -135,7 +136,9 @@ pub async fn ensure_asset(
     let mut alternate_keys = Vec::new();
     let champion_filename = if kind == "champion" {
         let ChampionIcon { filename, name_key } =
-            champions.get(cache_directory, version, &cache_key)?;
+            lookups
+                .champions
+                .get(cache_directory, version, &cache_key)?;
         let id_key = normalized_asset_key(filename.trim_end_matches(".png"));
         path = icons.join(format!("{name_key}.png"));
         // Keep using portraits cached under either the display name or Riot's ID.
@@ -150,8 +153,17 @@ pub async fn ensure_asset(
     } else {
         None
     };
-    // History uses these images for recognition across recorded patches. A new
-    // manifest can coexist with usable artwork cached under the preceding patch.
+    let remote_url = match &champion_filename {
+        Some(filename) => format!("{BASE_URL}/cdn/{version}/img/champion/{filename}"),
+        None => asset_remote_url(
+            cache_directory,
+            version,
+            kind,
+            if kind == "item" { &cache_key } else { asset },
+        )?,
+    };
+    // Serve compatible cached art while the requested patch fills in the background.
+    // Never promote fallback bytes into the exact-patch cache.
     let requested = version_key(version);
     let mut previous = fs::read_dir(cache_directory)
         .ok()
@@ -162,26 +174,59 @@ pub async fn ensure_asset(
         .filter(|candidate| valid_version(candidate) && version_key(candidate) < requested)
         .collect::<Vec<_>>();
     previous.sort_unstable_by_key(|candidate| std::cmp::Reverse(version_key(candidate)));
+    let mut fallback = None;
     for previous in previous {
-        let icons = cache_directory.join(previous).join("icons").join(kind);
+        let icons = cache_directory.join(&previous).join("icons").join(kind);
         if let Some(cached) = std::iter::once(&cache_key)
             .chain(&alternate_keys)
             .map(|key| icons.join(format!("{key}.png")))
             .find(|path| path.is_file())
+            && lookups.compatible(
+                cache_directory,
+                &previous,
+                version,
+                kind,
+                asset,
+                &remote_url,
+            )
         {
-            return Ok(cached);
+            fallback = Some(cached);
+            break;
         }
     }
     if !allow_network {
-        bail!("Data Dragon network access is disabled");
+        return fallback.context("Data Dragon network access is disabled");
     }
 
-    let remote_url = match champion_filename {
-        Some(filename) => format!("{BASE_URL}/cdn/{version}/img/champion/{filename}"),
-        None => asset_remote_url(cache_directory, version, kind, asset)?,
-    };
+    let client = client.clone();
+    let kind = kind.to_owned();
+    let job = lookups
+        .downloads
+        .queue(path.clone(), move |path| async move {
+            download_asset(&client, &remote_url, &kind, &path).await
+        });
+    if let Some(cached) = fallback {
+        return Ok(cached);
+    }
+    let mut job = job?;
+    let result = job
+        .wait_for(|state| !matches!(state, AssetDownload::Pending))
+        .await
+        .context("Data Dragon download did not finish")?;
+    if let AssetDownload::Failed { error, .. } = &*result {
+        bail!("{error}");
+    }
+    Ok(path)
+}
+
+async fn download_asset(
+    client: &reqwest::Client,
+    remote_url: &str,
+    kind: &str,
+    path: &Path,
+) -> Result<()> {
     let mut response = client
-        .get(&remote_url)
+        .get(remote_url)
         .send()
         .await
         .with_context(|| format!("failed to download Data Dragon {kind} icon"))?
@@ -212,8 +257,7 @@ pub async fn ensure_asset(
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    config::write_atomic(&path, &bytes)?;
-    Ok(path)
+    config::write_atomic(path, &bytes)
 }
 
 fn asset_cache_key(kind: &str, asset: &str) -> Result<String> {
@@ -304,6 +348,155 @@ fn spell_icon_filename(cache_directory: &Path, version: &str, spell: &str) -> Re
 struct ChampionIcon {
     filename: String,
     name_key: String,
+}
+
+#[derive(Default)]
+pub(crate) struct AssetLookups {
+    champions: ChampionLookups,
+    items: Mutex<HashMap<String, HashMap<String, String>>>,
+    downloads: Arc<AssetDownloads>,
+}
+
+impl AssetLookups {
+    fn compatible(
+        &self,
+        cache: &Path,
+        previous: &str,
+        version: &str,
+        kind: &str,
+        asset: &str,
+        url: &str,
+    ) -> bool {
+        let filename = url.rsplit('/').next();
+        match kind {
+            "champion" => self
+                .champions
+                .get(cache, previous, &normalized_asset_key(asset))
+                .is_ok_and(|icon| Some(icon.filename.as_str()) == filename),
+            "spell" => spell_icon_filename(cache, previous, asset)
+                .is_ok_and(|icon| Some(icon.as_str()) == filename),
+            "rune" => {
+                asset_remote_url(cache, previous, kind, asset).is_ok_and(|previous| previous == url)
+            }
+            "item" => asset.parse::<u32>().is_ok_and(|id| {
+                let id = id.to_string();
+                self.item_name(cache, version, &id).is_some_and(|name| {
+                    self.item_name(cache, previous, &id).as_ref() == Some(&name)
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    fn item_name(&self, cache: &Path, version: &str, asset: &str) -> Option<String> {
+        let mut items = self
+            .items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let names = match items.entry(version.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bytes = fs::read(cache.join(version).join("item.json")).ok()?;
+                let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                entry.insert(
+                    manifest
+                        .get("data")?
+                        .as_object()?
+                        .iter()
+                        .filter_map(|(id, item)| {
+                            Some((id.clone(), item.get("name")?.as_str()?.to_owned()))
+                        })
+                        .collect(),
+                )
+            }
+        };
+        names.get(asset).cloned()
+    }
+}
+
+enum AssetDownload {
+    Pending,
+    Ready,
+    Failed { error: String, retry: Instant },
+}
+
+struct AssetDownloads {
+    permits: Semaphore,
+    jobs: Mutex<HashMap<PathBuf, watch::Receiver<AssetDownload>>>,
+}
+
+impl Default for AssetDownloads {
+    fn default() -> Self {
+        Self {
+            permits: Semaphore::new(6),
+            jobs: Mutex::default(),
+        }
+    }
+}
+
+impl AssetDownloads {
+    fn queue<F, Fut>(
+        self: &Arc<Self>,
+        path: PathBuf,
+        fetch: F,
+    ) -> Result<watch::Receiver<AssetDownload>>
+    where
+        F: FnOnce(PathBuf) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        const MAX_JOBS: usize = 256;
+        let now = Instant::now();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(job) = jobs.get(&path) {
+            if !matches!(*job.borrow(), AssetDownload::Failed { retry, .. } if retry <= now) {
+                return Ok(job.clone());
+            }
+            jobs.remove(&path);
+        }
+        if jobs.len() >= MAX_JOBS {
+            // Keep space for new artwork even after many distinct download failures.
+            jobs.retain(|_, job| matches!(*job.borrow(), AssetDownload::Pending));
+        }
+        ensure!(jobs.len() < MAX_JOBS, "Data Dragon download queue is full");
+        let (finished, job) = watch::channel(AssetDownload::Pending);
+        jobs.insert(path.clone(), job.clone());
+        drop(jobs);
+
+        // One task owns the cache write even if an individual WebView request is canceled.
+        let downloads = Arc::clone(self);
+        tokio::spawn(async move {
+            let _permit = downloads
+                .permits
+                .acquire()
+                .await
+                .expect("artwork semaphore stays open");
+            let result = if path.is_file() {
+                Ok(())
+            } else {
+                fetch(path.clone()).await
+            };
+            let mut jobs = downloads
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match result {
+                Ok(()) => {
+                    finished.send_replace(AssetDownload::Ready);
+                    jobs.remove(&path);
+                }
+                Err(error) => {
+                    finished.send_replace(AssetDownload::Failed {
+                        error: format!("{error:#}"),
+                        retry: Instant::now() + Duration::from_secs(60),
+                    });
+                }
+            }
+        });
+        Ok(job)
+    }
 }
 
 #[derive(Default)]
@@ -736,10 +929,22 @@ mod tests {
         fs::create_dir_all(&older).unwrap();
         let boots = older.join("1001.png");
         fs::write(&boots, b"offline fixture").unwrap();
+        fs::write(older.join("1004.png"), b"reassigned item").unwrap();
         // A completed version check may have cached manifests without fetching any icons.
         fs::create_dir(root.path().join("16.22.2")).unwrap();
         let client = reqwest::Client::new();
-        let lookups = ChampionLookups::default();
+        let lookups = AssetLookups::default();
+        fs::create_dir(root.path().join("16.23.1")).unwrap();
+        for (version, changed_name) in [("16.22.1", "Old item"), ("16.23.1", "New item")] {
+            fs::write(
+                root.path().join(version).join("item.json"),
+                serde_json::to_vec(&serde_json::json!({ "data": {
+                    "1001": { "name": "Boots" }, "1004": { "name": changed_name }
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
         let lookup = || {
             ensure_asset(
                 &client,
@@ -752,18 +957,132 @@ mod tests {
             )
         };
         assert_eq!(lookup().await.unwrap(), boots);
+        assert!(
+            ensure_asset(
+                &client,
+                root.path(),
+                &lookups,
+                "16.23.1",
+                "item",
+                "1004",
+                false
+            )
+            .await
+            .is_err()
+        );
 
         let new = root.path().join("16.23.1/icons/item");
         fs::create_dir_all(&new).unwrap();
         let current = new.join("1001.png");
-        fs::write(&current, b"exact patch fixture").unwrap();
+        let (start, held) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        lookups
+            .downloads
+            .queue(current.clone(), |path| async move {
+                held.await?;
+                config::write_atomic(&path, b"exact patch fixture")?;
+                finish.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let mut joined = lookups
+            .downloads
+            .queue(current.clone(), |_| async move {
+                panic!("duplicate Data Dragon refresh");
+            })
+            .unwrap();
+        assert_eq!(lookup().await.unwrap(), boots);
+        start.send(()).unwrap();
+        finished.await.unwrap();
+        assert!(matches!(
+            *joined
+                .wait_for(|state| !matches!(state, AssetDownload::Pending))
+                .await
+                .unwrap(),
+            AssetDownload::Ready
+        ));
         assert_eq!(lookup().await.unwrap(), current);
+        assert_eq!(fs::read(current).unwrap(), b"exact patch fixture");
+        assert_eq!(fs::read(boots).unwrap(), b"offline fixture");
     }
 
     #[test]
     fn rejects_a_manifest_without_a_data_map() {
         assert!(validate_manifest(br#"{"version":"1"}"#, "item").is_err());
         assert!(validate_rune_manifest(br#"[]"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn cache_misses_share_downloads_and_concurrency_with_refreshes() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = Arc::new(AssetDownloads::default());
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let mut jobs = Vec::new();
+        for index in 0..7 {
+            let gate = Arc::clone(&gate);
+            let started = started.clone();
+            jobs.push(
+                downloads
+                    .queue(
+                        root.path().join(format!("{index}.png")),
+                        move |path| async move {
+                            started.send(index)?;
+                            gate.acquire().await?.forget();
+                            if index == 0 {
+                                bail!("fixture download failed");
+                            }
+                            config::write_atomic(&path, b"fixture artwork")
+                        },
+                    )
+                    .unwrap(),
+            );
+        }
+        // A foreground lookup joins a preexisting job even after its original
+        // receiver was dropped. Both success and failure are shared.
+        drop(jobs.remove(0));
+        let join = |index| {
+            downloads
+                .queue(root.path().join(format!("{index}.png")), |_| async {
+                    panic!("joined download must not start again");
+                })
+                .unwrap()
+        };
+        let mut missing = join(0);
+        let mut available = join(1);
+        let mut started_indices = Vec::new();
+        for _ in 0..6 {
+            started_indices.push(starts.recv().await.unwrap());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), starts.recv())
+                .await
+                .is_err()
+        );
+        gate.add_permits(7);
+        assert!(matches!(
+            *missing.wait_for(|state| !matches!(state, AssetDownload::Pending)).await.unwrap(),
+            AssetDownload::Failed { ref error, .. } if error == "fixture download failed"
+        ));
+        assert!(matches!(*join(0).borrow(), AssetDownload::Failed { .. }));
+        assert!(matches!(
+            *available
+                .wait_for(|state| !matches!(state, AssetDownload::Pending))
+                .await
+                .unwrap(),
+            AssetDownload::Ready
+        ));
+        started_indices.push(starts.recv().await.unwrap());
+        started_indices.sort_unstable();
+        assert_eq!(started_indices, [0, 1, 2, 3, 4, 5, 6]);
+        for job in &mut jobs {
+            assert!(matches!(
+                *job.wait_for(|state| !matches!(state, AssetDownload::Pending))
+                    .await
+                    .unwrap(),
+                AssetDownload::Ready
+            ));
+        }
     }
 
     #[test]
@@ -823,7 +1142,7 @@ mod tests {
         let icons = version.join("icons/champion");
         fs::create_dir_all(&icons).unwrap();
         let client = reqwest::Client::new();
-        let lookups = ChampionLookups::default();
+        let lookups = AssetLookups::default();
         let manifest = version.join("champion.json");
         fs::write(&manifest, b"{").unwrap();
         assert!(

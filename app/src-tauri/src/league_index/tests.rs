@@ -553,6 +553,39 @@ fn card_facts_survive_bounded_imports_before_replay_is_prepared() {
         serde_json::to_value(&index.history(&query, 1).unwrap().rows[0].stats).unwrap(),
         expected
     );
+    // Older caches can continue serving checked card facts during the upgrade.
+    index
+        .db
+        .execute_batch(
+            "DROP TRIGGER invalidate_history_result;
+         ALTER TABLE recordings DROP COLUMN history_result_json;",
+        )
+        .unwrap();
+    drop(index);
+    let legacy = Index::reader(f.cache.path(), f.root.path()).unwrap();
+    assert!(!legacy.history_result_ready);
+    assert_eq!(
+        serde_json::to_value(&legacy.history(&query, 1).unwrap().rows[0].stats).unwrap(),
+        expected
+    );
+    drop(legacy);
+    let mut index = Index::open(f.cache.path(), f.root.path()).unwrap();
+    index
+        .history_recording(f.root.path(), &f.summary, false, &|| Ok(()))
+        .unwrap();
+    let has_projection: bool = index
+        .db
+        .query_row(
+            "SELECT history_result_json IS NOT NULL FROM recordings WHERE media_id=?1",
+            [f.source.media_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(has_projection);
+    assert_eq!(
+        index.progress(&f.source.media_id, 0).unwrap().status,
+        "ready"
+    );
     // A real final-result change must replace the displayed facts, rather than
     // preserving an older enrichment to conceal loading.
     let mut changed = result;
@@ -1889,7 +1922,7 @@ fn history_rejects_oversized_rows_before_deserialization() {
         )
         .unwrap_err();
     assert!(
-        error.to_string().contains("history input capacity"),
+        error.to_string().contains("history row input capacity"),
         "{error}"
     );
 }

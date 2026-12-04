@@ -193,6 +193,128 @@ fn plan(index: &Index, label: &str, sql: &str, bindings: &[&dyn rusqlite::ToSql]
 }
 
 #[test]
+fn dense_history_uses_compact_facts_and_legacy_rows_keep_bounded_pages() {
+    let fixture = Fixture::new(1);
+    let mut index = fixture.index();
+    let result = include_str!(
+        "../../../../fixtures/preprod-library/library/games/1792431584/league_result.json"
+    );
+    let mut result: chronobreak_league_data::ResultFile = serde_json::from_str(result).unwrap();
+    let tx = index.db.transaction().unwrap();
+    tx.execute("DELETE FROM recordings", []).unwrap();
+    for n in 0..50 {
+        let media = MediaId::parse(&synthetic_media(n)).unwrap();
+        let mut summary = fixture.summary.clone();
+        summary.media_id = Some(media.clone());
+        summary.timestamp = format!("{n:010}");
+        summary.match_group = Some(format!("{n:064x}"));
+        result.media_id = media;
+        tx.execute(
+            "INSERT INTO recordings(media_id,bundle,recorded_at,champion,mode,saved,outcome,summary_json,result_json,
+             telemetry_status,facts_current,match_group) VALUES (?1,?2,?3,?4,?5,0,'unknown',?6,?7,'ready',1,?8)",
+            params![result.media_id.as_str(), summary.timestamp, summary.recorded_at, summary.champion,
+                summary.game_mode, serde_json::to_string(&summary).unwrap(), serde_json::to_string(&result).unwrap(),
+                summary.match_group],
+        ).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let first = index
+        .history(
+            &HistoryQuery {
+                limit: 50,
+                ..Default::default()
+            },
+            50,
+        )
+        .unwrap();
+    assert!(!first.rows.is_empty() && first.rows.len() < 50);
+    let legacy_card = serde_json::to_value(&first.rows[0]).unwrap();
+    let mut found: Vec<_> = first.rows.into_iter().map(|row| row.media_id).collect();
+    let mut after = first.next;
+    while let Some(cursor) = after {
+        assert_eq!(found.last(), Some(&cursor.media_id));
+        let page = index
+            .history(
+                &HistoryQuery {
+                    after: Some(cursor),
+                    limit: 50,
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert!(!page.rows.is_empty());
+        found.extend(page.rows.into_iter().map(|row| row.media_id));
+        after = page.next;
+    }
+    assert_eq!(
+        found,
+        (0..50)
+            .map(|n| MediaId::parse(&synthetic_media(n)).unwrap())
+            .collect::<Vec<_>>()
+    );
+
+    let card = serde_json::to_string(&FinalHistoryFacts::from_result(&result)).unwrap();
+    index
+        .db
+        .execute("UPDATE recordings SET history_result_json=?1", [&card])
+        .unwrap();
+    let (legacy_bytes, compact_bytes): (i64, i64) = index
+        .db
+        .query_row(
+            "SELECT SUM(length(CAST(summary_json AS BLOB))+length(CAST(result_json AS BLOB))),
+                SUM(length(CAST(summary_json AS BLOB))+length(CAST(history_result_json AS BLOB)))
+         FROM recordings",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    eprintln!(
+        "50 matches: {legacy_bytes} input bytes before, {compact_bytes} with compact card facts"
+    );
+    assert!(legacy_bytes > MAX_RESPONSE_BYTES as i64);
+    assert!(compact_bytes < legacy_bytes / 10);
+
+    let page = index
+        .history(
+            &HistoryQuery {
+                limit: 50,
+                ..Default::default()
+            },
+            50,
+        )
+        .unwrap();
+    assert!(page.next.is_none());
+    assert_eq!(serde_json::to_value(&page.rows[0]).unwrap(), legacy_card);
+    assert_eq!(
+        page.rows
+            .into_iter()
+            .map(|row| row.media_id)
+            .collect::<Vec<_>>(),
+        found
+    );
+
+    // A legacy writer may replace the full result without updating card facts.
+    index
+        .db
+        .execute(
+            "UPDATE recordings SET result_json=NULL WHERE media_id=?1",
+            [found[0].as_str()],
+        )
+        .unwrap();
+    let stored: Option<String> = index
+        .db
+        .query_row(
+            "SELECT history_result_json FROM recordings WHERE media_id=?1",
+            [found[0].as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored.is_none());
+}
+
+#[test]
 fn measurement_fixture_keeps_history_keyset_and_exact_actor_identity() {
     let f = Fixture::new(1);
     let mut index = f.index();
