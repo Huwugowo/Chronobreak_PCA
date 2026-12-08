@@ -197,6 +197,72 @@ fn assert_whole_coverage(index: &Index, scope: &ScopeQuery) {
 }
 
 #[test]
+fn journal_event_timestamps_round_trip_without_weakening_fingerprints() {
+    let timestamp = 0.015173300169408321_f64;
+    for corrupt in [false, true] {
+        let mut fixture = Fixture::new(1);
+        let pending = fixture
+            .events
+            .prepare(
+                &fixture.source,
+                vec![obs::Event {
+                    source_id: Some(99),
+                    source_time: serde_json::Number::from_f64(timestamp),
+                    game_tick: Some(GameTick::new(15_173).unwrap()),
+                    name: Some("GameStart".into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let mut revisions = pending.revisions().to_vec();
+        if corrupt {
+            revisions[0].fingerprint[0] ^= 1;
+        }
+        fixture.commit(
+            &[Record::EventObservation {
+                evidence: fixture.evidence(100, Endpoint::Events, Some(4)),
+                revisions,
+            }],
+            true,
+        );
+
+        let journal_path = fixture.directory.join(JOURNAL);
+        let journal_bytes = fs::read(&journal_path).unwrap();
+        let mut index = fixture.index();
+        let progress = index.recording(fixture.root.path(), &fixture.summary, false, &|| Ok(()));
+        if corrupt {
+            assert!(
+                progress
+                    .unwrap_err()
+                    .to_string()
+                    .contains("event revision contract")
+            );
+            assert_eq!(
+                index.progress(&fixture.source.media_id, 0).unwrap().status,
+                "unavailable"
+            );
+        } else {
+            let progress = progress.unwrap();
+            assert_eq!(progress.status, "ready");
+            assert_eq!(progress.position.as_ref(), Some(fixture.writer.position()));
+            let window = index
+                .events(&fixture.window(), &fixture.timeline())
+                .unwrap();
+            let event = window
+                .events
+                .iter()
+                .find(|event| event.revision.event.source_id == Some(99))
+                .unwrap();
+            assert_eq!(
+                event.revision.event.source_time.as_ref().unwrap().as_f64(),
+                Some(timestamp)
+            );
+        }
+        assert_eq!(fs::read(journal_path).unwrap(), journal_bytes);
+    }
+}
+
+#[test]
 fn pages_commits_atomically_and_skips_unchanged_sources() {
     let f = Fixture::new(IMPORT_BATCHES + 1);
     let mut index = f.index();

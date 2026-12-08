@@ -42,6 +42,7 @@ pub(crate) use query::{
 };
 
 const VERSION: i64 = 11;
+const JOURNAL_TIMESTAMP_RECOVERY_VERSION: i64 = 1;
 const JOURNAL: &str = "league_observations.jsonl";
 const MAX_JOURNAL: u64 = 4 * 1024 * 1024 * 1024;
 // Journal batches are streamed and checked individually. Group their SQL writes
@@ -193,12 +194,13 @@ impl Index {
             PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608;
             PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")?;
         let root = root.to_str().context("index root encoding")?;
-        let (has_identity_table, ranked_lp_ready, history_result_ready): (bool, bool, bool) = db.query_row(
+        let (has_identity_table, ranked_lp_ready, history_result_ready, migration_version): (bool, bool, bool, i64) = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cache_identity'),
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recordings_ranked_lp'),
-                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='invalidate_history_result')",
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='invalidate_history_result'),
+                (SELECT user_version FROM pragma_user_version)",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let identity: Option<(String, i64)> = if has_identity_table {
             db.query_row("SELECT root,version FROM cache_identity", [], |r| {
@@ -240,6 +242,21 @@ impl Index {
                      UPDATE recordings SET history_result_json=NULL WHERE media_id=NEW.media_id;
                  END;",
             )?;
+            tx.commit()?;
+        }
+        if migration_version < JOURNAL_TIMESTAMP_RECOVERY_VERSION {
+            let tx = db.transaction()?;
+            // Older caches settled timestamp fingerprint failures as unavailable
+            // with no retained journal projection. Retry those candidates once;
+            // card facts and retained journal or overlay work stay current.
+            tx.execute(
+                "UPDATE recordings SET telemetry_status='pending', source_stamp=NULL
+                 WHERE telemetry_status='unavailable' AND source_stamp IS NOT NULL
+                   AND journal_header IS NULL AND source_identity IS NULL
+                   AND position_json IS NULL AND checkpoint_json IS NULL AND tail_bytes=0",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", JOURNAL_TIMESTAMP_RECOVERY_VERSION)?;
             tx.commit()?;
         }
         Ok(Self {

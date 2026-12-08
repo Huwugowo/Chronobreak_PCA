@@ -5958,6 +5958,39 @@
       "notes": "The existing preparation event retries details and restarts overlay pagination. Since a927654 the second pass includes scoreboard data. Verify request counts with a held initialization, an unchanged settled revision and a genuinely changed revision."
     },
     {
+      "id": "QB-REPLAY-034",
+      "kind": "feature",
+      "stage": "ready",
+      "name": "Recover replays rejected during journal import",
+      "description": "Load valid recorded events and scoreboard data when journal timestamps require exact JSON float parsing, and recover failed projections on app upgrade.",
+      "priority": "P1",
+      "area": "replay",
+      "status": "done",
+      "parent_id": "EPIC-REPLAY",
+      "dependencies": ["QB-DATA-006", "QB-LIB-027"],
+      "execution": {
+        "workflow": "planned",
+        "plan": "docs/exec-plans/qb-replay-034-journal-recovery.md",
+        "progress": "docs/execution/qb-replay-034.md"
+      },
+      "acceptance_criteria": [
+        "Existing valid journals with exactly serialized event timestamps import through normal background preparation with event, playhead and scoreboard data available. Existing fingerprint, checksum, identity and committed-position validation still reject invalid sources.",
+        "App upgrade retries previously failed journal imports once in the existing cache and preserves checked History facts and healthy prepared projections. Permanent errors settle again without additional retries on unchanged sources.",
+        "The supplied recording projects the confirmed History loss, 12/9/10 KDA, 136 events, complete overlay data, and all 12 local champion kills through existing unambiguous attribution. Input sidecars remain byte-identical.",
+        "The fix adds no redundant decode, replay-opening work, polling, or full-cache invalidation. The recorder's acquisition path and persisted format stay compatible."
+      ],
+      "verification": [
+        {"type": "automated", "description": "Exercise a synthetic committed timestamp, strict corruption rejection, selective cache recovery and resettlement, source-byte preservation, and the affected app/frontend baselines."},
+        {"type": "automated", "description": "Run the native headless preparation path and replay data reads with a disposable copy of the complete supplied sidecars and fixture media. Verify final result, timeline, scoreboard and effective actor attribution."},
+        {"type": "benchmark", "description": "Compare healthy-source bounded imports on the same fixtures, recording batches, elapsed time, and ready-projection reuse."}
+      ],
+      "evidence": [
+        "Exact JSON float parsing preserves event fingerprints. Native regressions verify strict corruption rejection, a one-time retry of cached journal failures, and reuse of healthy projections.",
+        "The fixed executable upgraded a copy of the pre-fix cache and recovered 136 events, 1,016 complete scoreboard samples and all 12 local kills, with the confirmed 12/9/10 loss and all seven sidecar hashes preserved.",
+        "Passed 246 native and 72 viewer/controller tests, app format and strict Clippy. Both healthy fixtures kept their original import page counts and reused prepared data with zero reimported batches."
+      ]
+    },
+    {
       "id": "QB-CLIP-015",
       "kind": "feature",
       "stage": "ready",

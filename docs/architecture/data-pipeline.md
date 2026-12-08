@@ -138,6 +138,12 @@ bounded page checks ownership independently. Unchanged summaries keep their sear
 facts current when other recordings enter/leave the catalog. A bad recording
 settles as unavailable for its source version without blocking later recordings.
 
+Desktop journal decoding preserves the exact floating-point values used in
+event fingerprints. The cache upgrade queues one background retry for settled
+failures without a retained journal projection. Checked card facts and healthy
+prepared sources stay current. A source that still fails settles through the
+normal unavailable state.
+
 Catalog identity depends on actual library membership/basic metadata, rather
 than a window-specific admission token. Source fingerprints include both final
 result files, metadata other than the saved flag, the observation manifest and

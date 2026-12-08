@@ -1598,6 +1598,117 @@ mod tests {
             .unwrap();
     }
     #[tokio::test]
+    async fn upgrade_retries_failed_journals_once_and_reuses_healthy_replays() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = ApprovedRoot::new(directory.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        library::tests::write_matched_game(root.path(), "100", "2026-08-05T10:00:00Z", false);
+        let corrupt_media = MediaId::parse("11111111-2222-4333-8444-555555555556").unwrap();
+        let corrupt = library::tests::write_matched_game_with_media(
+            root.path(),
+            "102",
+            "2026-08-07T10:00:00Z",
+            false,
+            &corrupt_media,
+            "9007199254740995",
+        );
+        std::fs::write(
+            corrupt.join("league_observations.jsonl"),
+            b"invalid journal",
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut state = Preparation::default();
+        prepare(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut state,
+            &Changes::all(),
+        )
+        .await
+        .unwrap();
+
+        let recovery_media = MediaId::parse("11111111-2222-4333-8444-555555555557").unwrap();
+        let recovery = library::tests::write_matched_game_with_media(
+            root.path(),
+            "101",
+            "2026-08-06T10:00:00Z",
+            false,
+            &recovery_media,
+            "9007199254740993",
+        );
+        let result_bytes =
+            serde_json::to_vec(&library::tests::result_fixture(&recovery_media)).unwrap();
+        let result_path = recovery.join("league_result.json");
+        std::fs::write(&result_path, &result_bytes).unwrap();
+        let journal_path = recovery.join("league_observations.jsonl");
+        let journal_bytes = std::fs::read(&journal_path).unwrap();
+        let games = library::list_games(root.path()).unwrap();
+        let game = |bundle: &str| games.iter().find(|game| game.timestamp == bundle).unwrap();
+        {
+            let mut writer = Index::open(cache.path(), root.path()).unwrap();
+            writer
+                .history_recording(root.path(), game("101"), false, &|| Ok(()))
+                .unwrap();
+            writer.preparation_failed(root.path(), game("101")).unwrap();
+        }
+        let db = rusqlite::Connection::open(league_index::cache_path(cache.path(), root.path()))
+            .unwrap();
+        db.pragma_update(None, "user_version", 0).unwrap();
+        let history_facts = || {
+            db.query_row(
+                "SELECT history_stamp, result_json, facts_current FROM recordings WHERE bundle='101'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+            ).unwrap()
+        };
+        let history_before = history_facts();
+        assert!(history_before.2);
+        let progress = |bundle| {
+            Index::reader(cache.path(), root.path())
+                .unwrap()
+                .prepared_progress(root.path(), game(bundle))
+                .unwrap()
+        };
+        let healthy_before = progress("100");
+        assert_eq!(healthy_before.status, "ready");
+        assert_eq!(progress("101").status, "unavailable");
+        assert_eq!(progress("102").status, "unavailable");
+        db.execute_batch(
+            "CREATE TRIGGER forbid_healthy_reimport BEFORE INSERT ON commits
+             WHEN (SELECT bundle FROM recordings WHERE media_id=NEW.media_id)='100'
+             BEGIN SELECT RAISE(ABORT, 'healthy replay was reimported'); END;",
+        )
+        .unwrap();
+
+        // Simulate a writer restart after migration, before any journal retry.
+        drop(Index::open(cache.path(), root.path()).unwrap());
+        assert_eq!(progress("101").status, "pending");
+        assert_eq!(progress("102").status, "pending");
+        assert_eq!(history_facts(), history_before);
+        prepare(
+            root.path(),
+            cache.path(),
+            &stop,
+            &mut Preparation::default(),
+            &Changes::all(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(progress("100"), healthy_before);
+        assert_eq!(progress("101").status, "ready");
+        assert_eq!(history_facts(), history_before);
+        let corrupt_after = progress("102");
+        assert_eq!(corrupt_after.status, "unavailable");
+
+        drop(Index::open(cache.path(), root.path()).unwrap());
+        assert_eq!(progress("102"), corrupt_after);
+        assert_eq!(std::fs::read(journal_path).unwrap(), journal_bytes);
+        assert_eq!(std::fs::read(result_path).unwrap(), result_bytes);
+    }
+
+    #[tokio::test]
     async fn isolates_a_corrupt_recording_and_prunes_removed_bundles() {
         let directory = tempfile::tempdir().unwrap();
         let root = ApprovedRoot::new(directory.path()).unwrap();
